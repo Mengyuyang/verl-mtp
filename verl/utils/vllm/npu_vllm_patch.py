@@ -172,6 +172,42 @@ def vllm_v013_weight_loader_method_wrapper(fn):
     return wrapper
 
 
+def _patch_legacy_fused_moe_weight_loader(fused_moe):
+    """Patch the class-based ``FusedMoE`` loader when that API is present.
+
+    vLLM releases through 0.23 expose ``FusedMoE`` as a class and keep the
+    expert ``weight_loader`` on that class.  Newer vLLM revisions expose the
+    same public name as a factory function; the loader then belongs to the
+    returned runner's ``routed_experts`` module.  Reading
+    ``FusedMoE.weight_loader`` unconditionally therefore fails during import
+    on the factory API.
+
+    This helper intentionally retains only the existing, unquantized legacy
+    layout wrapper.  It does not copy that transpose wrapper to the modular
+    API or add FP8/QAT handling; those paths own different loader semantics.
+    The modular API is intentionally left to vLLM, the selected backend, and
+    vLLM's native layerwise reload lifecycle; this compatibility helper does
+    not infer or replace a loader owned by the returned runner.
+
+    Returns ``True`` if the legacy class is patched (or already patched), and
+    ``False`` if ``fused_moe`` does not provide the legacy class capability.
+    """
+
+    weight_loader = getattr(fused_moe, "weight_loader", None)
+    if not isinstance(fused_moe, type) or not callable(weight_loader):
+        return False
+
+    # Module import can be retried in worker subprocesses.  Stacking this
+    # wrapper would transpose the same Parameter more than once.
+    if getattr(weight_loader, "_verl_npu_weight_loader_patched", False):
+        return True
+
+    wrapped_weight_loader = vllm_v013_weight_loader_method_wrapper(weight_loader)
+    wrapped_weight_loader._verl_npu_weight_loader_patched = True
+    fused_moe.weight_loader = wrapped_weight_loader
+    return True
+
+
 def patch_vllm013_rotary_emb():
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
@@ -199,13 +235,15 @@ if is_torch_npu_available(check_device=False):
         from vllm.model_executor.layers.fused_moe import FusedMoE
 
         patch_vllm013_rotary_emb()
-        FusedMoE.weight_loader = vllm_v013_weight_loader_method_wrapper(FusedMoE.weight_loader)
+        _patch_legacy_fused_moe_weight_loader(FusedMoE)
     elif _VLLM_VERSION >= version.parse("0.18.0"):
         # Disable flash_attn in RotaryEmbedding (NPU) when VLLM >= 0.18
         from vllm.model_executor.layers.fused_moe import FusedMoE
 
         patch_vllm013_rotary_emb()
-        FusedMoE.weight_loader = vllm_v013_weight_loader_method_wrapper(FusedMoE.weight_loader)
+        # Current vLLM exposes FusedMoE as a factory function.  Capability
+        # detection keeps that import path valid without version guessing.
+        _patch_legacy_fused_moe_weight_loader(FusedMoE)
 
     VERL_NPU_ENABLE_A2_PATCH_VLLM_ASCEND_MC2 = bool(int(os.getenv("VERL_NPU_ENABLE_A2_PATCH_VLLM_ASCEND_MC2", "1")))
     if VERL_NPU_ENABLE_A2_PATCH_VLLM_ASCEND_MC2:
