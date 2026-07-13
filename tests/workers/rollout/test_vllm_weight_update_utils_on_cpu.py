@@ -271,6 +271,7 @@ def _make_standard_npu_reload_fakes(
     initialize_error=None,
     finalize_error=None,
     reload_api_available=True,
+    receive_impl=None,
 ):
     """Build fake vLLM modules for the standard NPU online-reload lifecycle."""
 
@@ -279,6 +280,9 @@ def _make_standard_npu_reload_fakes(
             events.append("receiver:init")
 
         def receive_weights(self, on_bucket_received):
+            if receive_impl is not None:
+                receive_impl(on_bucket_received)
+                return
             for bucket_name in bucket_names:
                 on_bucket_received([(bucket_name, torch.zeros(1))])
 
@@ -357,9 +361,20 @@ def _build_standard_reload_worker(
     worker.local_rank = 0
     worker._is_qat_model = False
     worker._is_modelopt_qat = False
-    worker._standard_npu_reload_failure = None
     worker._get_zmq_handle = lambda: "ipc://cpu-test"
     return worker
+
+
+def test_common_model_iterators_preserve_existing_target_drafter_occurrences():
+    """Native-only deduplication must not change CUDA or legacy iterators."""
+    shared_top_level_model = _ToyModel()
+    worker = _build_standard_reload_worker(shared_top_level_model, shared_top_level_model)
+
+    assert list(worker._iter_all_models()) == [shared_top_level_model, shared_top_level_model]
+    assert list(worker._iter_all_models_with_config()) == [
+        (shared_top_level_model, worker.model_runner.vllm_config.model_config),
+        (shared_top_level_model, "draft_config"),
+    ]
 
 
 def test_standard_npu_reload_allows_official_mtp_shared_submodules():
@@ -412,11 +427,12 @@ def test_standard_npu_reload_validates_mtp_draft_config_before_mutation(caplog):
     assert "model state was not changed" in caplog.text
 
 
-def test_standard_reload_does_not_invoke_npu_layerwise_protocol_on_cuda():
+def test_cuda_update_does_not_call_native_npu_dispatch():
     events = []
     main_model = _ToyModel()
     worker = _build_standard_reload_worker(main_model)
     worker._update_weights = lambda *args, **kwargs: events.append("load")
+    worker._uses_native_npu_layerwise_reload = lambda *_args: pytest.fail("CUDA entered the NPU-only dispatch")
     fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
         events, bucket_names=("bucket",), device_type="cuda"
     )
@@ -427,6 +443,222 @@ def test_standard_reload_does_not_invoke_npu_layerwise_protocol_on_cuda():
     assert events == ["receiver:init", "load", "postprocess"]
 
 
+@pytest.mark.parametrize("forbidden_probe", ["cudagraph_mode", "enforce_eager", "capability"])
+def test_cuda_direct_path_never_probes_npu_graph_capability(forbidden_probe):
+    events = []
+    main_model = _ToyModel()
+    worker = _build_standard_reload_worker(main_model)
+    worker._update_weights = lambda *args, **kwargs: events.append("load")
+
+    class _GraphConfigTrap:
+        @property
+        def cudagraph_mode(self):
+            raise AssertionError("CUDA path accessed NPU cudagraph_mode")
+
+    class _ModelConfigTrap:
+        @property
+        def enforce_eager(self):
+            raise AssertionError("CUDA path accessed NPU enforce_eager")
+
+    if forbidden_probe == "cudagraph_mode":
+        worker.model_runner.vllm_config.compilation_config = _GraphConfigTrap()
+    elif forbidden_probe == "enforce_eager":
+        worker.model_runner.vllm_config.model_config = _ModelConfigTrap()
+    else:
+        worker._requires_native_layerwise_reload = lambda _models: pytest.fail(
+            "CUDA path scanned NPU native-reload capability"
+        )
+
+    fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
+        events, bucket_names=("bucket",), device_type="cuda"
+    )
+    fake_model_loader_utils.process_weights_after_loading = lambda *args, **kwargs: events.append("postprocess")
+
+    _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
+
+    assert events == ["receiver:init", "load", "postprocess"]
+
+
+def test_cuda_standard_mtp_keeps_direct_parameter_buffer_and_postprocess_flow(monkeypatch):
+    events = []
+    target = _ToyModel()
+    drafter = _ToyModel()
+    shared_embedding = torch.nn.Embedding(8, 4)
+    target.model.embed_tokens = shared_embedding
+    drafter.model.embed_tokens = shared_embedding
+    worker = _build_standard_reload_worker(target, drafter)
+
+    parameter_value = torch.full((4, 4), 3.0)
+    buffer_value = torch.arange(4, dtype=torch.float32) + 5
+
+    def _receive_one_bucket(on_bucket_received):
+        on_bucket_received(
+            [
+                ("model.layers.0.linear.weight", parameter_value),
+                ("model.layers.0.e_score_correction_bias", buffer_value),
+            ]
+        )
+
+    def _install_loader(model):
+        def _load_weights(weights):
+            names = [name for name, _ in weights]
+            events.append(f"load:{model._test_reload_name}:{','.join(names)}")
+            for name, value in weights:
+                if name == "model.layers.0.linear.weight":
+                    model.model.layers[0].linear.weight.data.copy_(value)
+
+        model.load_weights = _load_weights
+
+    _install_loader(target)
+    _install_loader(drafter)
+
+    original_apply = _vllm_rollout_utils.apply_buffer_updates
+
+    def _spy_apply(model, updates, named_buffers=None):
+        if updates:
+            events.append(f"buffer:{model._test_reload_name}")
+        return original_apply(model, updates, named_buffers=named_buffers)
+
+    monkeypatch.setattr(_vllm_rollout_utils, "apply_buffer_updates", _spy_apply)
+    monkeypatch.setattr(
+        _vllm_rollout_utils,
+        "patch_vllm_moe_model_weight_loader",
+        lambda model: events.append(f"patch:{model._test_reload_name}"),
+    )
+
+    fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
+        events,
+        device_type="cuda",
+        receive_impl=_receive_one_bucket,
+    )
+    fake_model_loader_utils.process_weights_after_loading = lambda model, *_args: events.append(
+        f"postprocess:{model._test_reload_name}"
+    )
+
+    _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
+
+    assert target.model.embed_tokens is drafter.model.embed_tokens
+    assert events == [
+        "patch:target",
+        "patch:drafter",
+        "receiver:init",
+        "load:target:model.layers.0.linear.weight",
+        "load:drafter:model.layers.0.linear.weight",
+        "buffer:target",
+        "buffer:drafter",
+        "postprocess:target",
+        "postprocess:drafter",
+    ]
+    torch.testing.assert_close(target.model.layers[0].linear.weight, parameter_value)
+    torch.testing.assert_close(drafter.model.layers[0].linear.weight, parameter_value)
+    torch.testing.assert_close(target.model.layers[0].e_score_correction_bias, buffer_value)
+    torch.testing.assert_close(drafter.model.layers[0].e_score_correction_bias, buffer_value)
+
+
+@pytest.mark.parametrize(
+    "mode, expected_events",
+    [
+        pytest.param(
+            "standard",
+            [
+                "patch:target",
+                "patch:drafter",
+                "receiver:init",
+                "load",
+                "postprocess:target",
+                "postprocess:drafter",
+            ],
+            id="standard-mtp",
+        ),
+        pytest.param("lora", ["lora:remove", "receiver:init", "load"], id="lora"),
+        pytest.param("fp8", ["receiver:init", "load"], id="fp8"),
+        pytest.param(
+            "qat",
+            [
+                "qat:prepare:target",
+                "qat:prepare:drafter",
+                "receiver:init",
+                "load",
+                "qat:post:target",
+                "qat:post:drafter",
+            ],
+            id="compressed-tensors-qat-mtp",
+        ),
+        pytest.param(
+            "modelopt",
+            [
+                "modelopt:prepare:target",
+                "receiver:init",
+                "load",
+                "modelopt:post:target",
+            ],
+            id="modelopt-qat",
+        ),
+    ],
+)
+def test_cuda_update_modes_keep_legacy_dispatch(mode, expected_events, monkeypatch):
+    """NPU native reload must be unreachable from every existing CUDA mode."""
+    events = []
+    target = _ToyModel()
+    drafter = _ToyModel()
+    worker = _build_standard_reload_worker(target, drafter)
+    worker._is_qat_model = mode == "qat"
+    worker._is_modelopt_qat = mode == "modelopt"
+    worker._uses_native_npu_layerwise_reload = lambda *_args: pytest.fail("CUDA entered the NPU-only dispatch")
+    worker._update_weights = lambda *args, **kwargs: events.append("load")
+    worker.remove_lora = lambda _lora_id: events.append("lora:remove")
+
+    monkeypatch.setattr(_vllm_rollout_utils, "is_fp8_model", lambda _config: mode == "fp8")
+    monkeypatch.setattr(
+        _vllm_rollout_utils,
+        "patch_vllm_moe_model_weight_loader",
+        lambda model: events.append(f"patch:{model._test_reload_name}"),
+    )
+
+    fake_qat = types.ModuleType("verl.utils.qat")
+    fake_qat.prepare_qat_for_load_weights = lambda model, **_kwargs: events.append(
+        f"qat:prepare:{model._test_reload_name}"
+    )
+    fake_qat.manual_process_weights_after_loading = lambda model: events.append(f"qat:post:{model._test_reload_name}")
+
+    fake_modelopt = types.ModuleType("verl.utils.modelopt")
+    fake_modelopt.__path__ = []
+    fake_modelopt_patch = types.ModuleType("verl.utils.modelopt.vllm_modelopt_patch")
+    fake_modelopt_patch.prepare_modelopt_for_weight_reload = lambda model, **_kwargs: events.append(
+        f"modelopt:prepare:{model._test_reload_name}"
+    )
+    fake_modelopt_patch.modelopt_process_weights_after_loading = lambda model: events.append(
+        f"modelopt:post:{model._test_reload_name}"
+    )
+
+    fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
+        events,
+        bucket_names=("bucket",),
+        device_type="cuda",
+    )
+    fakes.update(
+        {
+            "verl.utils.qat": fake_qat,
+            "verl.utils.modelopt": fake_modelopt,
+            "verl.utils.modelopt.vllm_modelopt_patch": fake_modelopt_patch,
+        }
+    )
+    fake_model_loader_utils.process_weights_after_loading = lambda model, *_args: events.append(
+        f"postprocess:{model._test_reload_name}"
+    )
+
+    peft_config = {"r": 8} if mode == "lora" else None
+    _run_with_fake_modules(
+        fakes,
+        lambda: worker.update_weights_from_ipc(
+            peft_config=peft_config,
+            base_sync_done=mode == "lora",
+        ),
+    )
+
+    assert events == expected_events
+
+
 def test_npu_eager_reload_retains_direct_load_protocol():
     events = []
     main_model = _ToyModel()
@@ -435,6 +667,23 @@ def test_npu_eager_reload_retains_direct_load_protocol():
     # Older supported vLLM releases do not expose compilation_config. The
     # capability check must fail closed to the existing direct-load path.
     del worker.model_runner.vllm_config.compilation_config
+    worker._update_weights = lambda *args, **kwargs: events.append("load")
+    fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
+        events, bucket_names=("bucket",), device_type="npu"
+    )
+    fake_model_loader_utils.process_weights_after_loading = lambda *args, **kwargs: events.append("postprocess")
+
+    _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
+
+    assert events == ["receiver:init", "load", "postprocess"]
+
+
+def test_npu_cudagraph_none_retains_direct_load_protocol():
+    events = []
+    main_model = _ToyModel()
+    worker = _build_standard_reload_worker(main_model)
+    graph_mode_type = type(worker.model_runner.vllm_config.compilation_config.cudagraph_mode)
+    worker.model_runner.vllm_config.compilation_config.cudagraph_mode = graph_mode_type.NONE
     worker._update_weights = lambda *args, **kwargs: events.append("load")
     fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
         events, bucket_names=("bucket",), device_type="npu"
@@ -545,7 +794,7 @@ def test_poisoned_standard_npu_worker_rejects_next_update_before_receiver():
         _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
     first_attempt_events = list(events)
 
-    with pytest.raises(RuntimeError, match="previous standard NPU reload may have partially updated"):
+    with pytest.raises(RuntimeError, match="previous native NPU reload may have partially updated"):
         _run_with_fake_modules(
             fakes,
             lambda: worker.update_weights_from_ipc(peft_config={"rank": 8}, base_sync_done=True),
@@ -595,3 +844,21 @@ def test_native_layerwise_loader_passes_complete_bucket_to_target_and_drafter():
 
     expected_names = ["model.layers.0.linear.weight", "model.layers.0.e_score_correction_bias"]
     assert received == {"target": expected_names, "drafter": expected_names}
+
+
+def test_native_layerwise_loader_owns_data_from_reused_receiver_buffer():
+    """A later IPC bucket must not overwrite data retained by vLLM reload."""
+    model = _ToyModel()
+    retained_weights = []
+    model.load_weights = lambda weights: retained_weights.extend(weights)
+    reused_buffer = torch.tensor([1.0])
+
+    vLLMColocateWorkerExtension._load_weights_with_native_layerwise([model], [("first.weight", reused_buffer.view(1))])
+    reused_buffer.fill_(2.0)
+    vLLMColocateWorkerExtension._load_weights_with_native_layerwise([model], [("second.weight", reused_buffer.view(1))])
+    reused_buffer.fill_(3.0)
+
+    assert [name for name, _ in retained_weights] == ["first.weight", "second.weight"]
+    torch.testing.assert_close(retained_weights[0][1], torch.tensor([1.0]))
+    torch.testing.assert_close(retained_weights[1][1], torch.tensor([2.0]))
+    assert retained_weights[0][1].untyped_storage().data_ptr() != reused_buffer.untyped_storage().data_ptr()

@@ -197,10 +197,6 @@ class vLLMColocateWorkerExtension:
         instance = super().__new__(cls)
         instance._is_qat_model = _is_qat_model
         instance._is_modelopt_qat = _is_modelopt_qat
-        # A failed standard NPU reload can leave only part of the model on the
-        # new policy version.  Ray may propagate the exception without
-        # destroying this actor, so retain a local fail-stop guard as well.
-        instance._standard_npu_reload_failure = None
         return instance
 
     def _get_drafter_model(self):
@@ -223,48 +219,45 @@ class vLLMColocateWorkerExtension:
 
         Only vLLM MTP drafter sync is supported for now. Independent non-MTP
         draft models are not compatible with actor weight loading through this path.
-
-        A model can be reachable through more than one vLLM wrapper (or a test
-        configuration can intentionally reuse the target as the drafter). Yield
-        each object only once so one bucket never loads the same model twice.
         """
-        seen_model_ids = set()
-        target_model = self.model_runner.model
-        seen_model_ids.add(id(target_model))
-        yield target_model
-
+        yield self.model_runner.model
         if self._use_mtp_drafter_weight_sync():
-            drafter_model = self._get_drafter_model()
-            if id(drafter_model) not in seen_model_ids:
-                yield drafter_model
+            yield self._get_drafter_model()
 
-    def _iter_all_models_with_config(self, *, require_mtp_draft_config: bool = False):
-        """Yield unique ``(model, model_config)`` pairs for post-processing.
+    def _iter_all_models_with_config(self):
+        """Yield (model, model_config) for models that need post-processing."""
+        yield self.model_runner.model, self.model_runner.vllm_config.model_config
+        if self._use_mtp_drafter_weight_sync():
+            draft_cfg = self._get_draft_model_config()
+            if draft_cfg is not None:
+                yield self._get_drafter_model(), draft_cfg
 
-        ``process_weights_after_loading`` needs the configuration belonging to
-        each model. During a standard NPU online reload, silently omitting an
-        MTP drafter whose config is unavailable would leave target and drafter
-        in different lifecycle states. ``require_mtp_draft_config`` therefore
-        turns that condition into a pre-load error.
+    def _get_native_npu_reload_models_with_config(self):
+        """Return the validated models used only by native NPU reload.
+
+        The common target/drafter iterators intentionally retain their existing
+        behavior for CUDA and all legacy loaders. Native reload needs two extra
+        invariants: every MTP model must have its own config before mutation,
+        and the same top-level model object must not enter the native lifecycle
+        twice. Keep both rules local to this NPU-only path.
         """
         target_model = self.model_runner.model
+        models_with_config = [(target_model, self.model_runner.vllm_config.model_config)]
         seen_model_ids = {id(target_model)}
-        yield target_model, self.model_runner.vllm_config.model_config
 
         if self._use_mtp_drafter_weight_sync():
             drafter_model = self._get_drafter_model()
             draft_cfg = self._get_draft_model_config()
             if draft_cfg is None:
-                if require_mtp_draft_config:
-                    raise RuntimeError(
-                        "Cannot start a standard NPU weight reload for an MTP drafter: "
-                        "vllm_config.speculative_config.draft_model_config is missing. "
-                        "No layerwise reload or weight load has been attempted."
-                    )
-                return
-
+                raise RuntimeError(
+                    "Cannot start a native NPU weight reload for an MTP drafter: "
+                    "vllm_config.speculative_config.draft_model_config is missing. "
+                    "No layerwise reload or weight load has been attempted."
+                )
             if id(drafter_model) not in seen_model_ids:
-                yield drafter_model, draft_cfg
+                models_with_config.append((drafter_model, draft_cfg))
+
+        return models_with_config
 
     @staticmethod
     def _requires_native_layerwise_reload(models) -> bool:
@@ -281,6 +274,38 @@ class vLLMColocateWorkerExtension:
             for module in model.modules()
         )
 
+    def _uses_native_npu_layerwise_reload(self, use_standard_weight_load: bool) -> bool:
+        """Select the native protocol after the caller has proved NPU.
+
+        This helper must never be called from CUDA. The cheap update-mode gates
+        come first, followed by graph configuration, and only then the module
+        capability scan. Missing or older configuration fails closed to veRL's
+        existing direct-load protocol.
+        """
+        if not use_standard_weight_load or self._is_qat_model or self._is_modelopt_qat:
+            return False
+
+        vllm_config = self.model_runner.vllm_config
+        model_config = getattr(vllm_config, "model_config", None)
+        if getattr(model_config, "enforce_eager", True):
+            return False
+
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
+        no_cudagraph_mode = getattr(type(cudagraph_mode), "NONE", None)
+        if no_cudagraph_mode is None or cudagraph_mode == no_cudagraph_mode:
+            return False
+
+        # Deduplication here only avoids a redundant capability scan. It does
+        # not alter the common model iterators or any CUDA/legacy load count.
+        candidate_models = []
+        seen_model_ids = set()
+        for model in self._iter_all_models():
+            if id(model) not in seen_model_ids:
+                seen_model_ids.add(id(model))
+                candidate_models.append(model)
+        return self._requires_native_layerwise_reload(candidate_models)
+
     def monkey_patch_model(self, vocab_size: int):
         for model in self._iter_all_models():
             # patch compute_logits to avoid sampling OOV token
@@ -288,38 +313,90 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
 
-    def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
-        """Update rollout weights from bucketed IPC transfer.
+    def _update_weights_from_ipc_with_native_npu_reload(self, receiver_cls, use_shm: bool):
+        """Run one complete native reload transaction for an NPU worker.
 
-        For the standard NPU path the lifecycle is deliberately ordered as:
-
-        1. validate target/drafter model configs without mutating weights;
-        2. initialize vLLM's standard layerwise reload for every model;
-        3. receive and load every bucket;
-        4. finalize vLLM's standard layerwise processing.
-
-        Layout conversion and graph-storage ownership remain backend concerns;
-        veRL does not define a second restore protocol. There is no safe generic
-        rollback once step 2 or 3 has started. Any exception is re-raised and a
-        persistent guard prevents this worker from being reused.
+        Preflight resolves the complete target/drafter topology and vLLM's
+        public lifecycle API before model mutation. Once the first initialize
+        call is attempted, any error can leave mixed reload state; the worker is
+        therefore marked unusable and must be recreated instead of falling back
+        to the legacy loader.
         """
+        native_reload_started = False
+        try:
+            models_with_config = self._get_native_npu_reload_models_with_config()
+            models = [model for model, _ in models_with_config]
+
+            try:
+                from vllm.model_executor.model_loader.reload import (
+                    finalize_layerwise_reload,
+                    initialize_layerwise_reload,
+                )
+            except ImportError as error:
+                raise RuntimeError(
+                    "The selected NPU backend requires vLLM's public layerwise reload API for graph-mode "
+                    "weight updates, but initialize_layerwise_reload/finalize_layerwise_reload is unavailable. "
+                    "Use a compatible vLLM release or disable graph mode. No model state has been changed."
+                ) from error
+
+            with torch.device(self.device):
+                for model in models:
+                    # The call itself can partially mutate a model before it
+                    # raises, so the fail-stop boundary starts immediately
+                    # before the first initialize attempt.
+                    native_reload_started = True
+                    initialize_layerwise_reload(model)
+
+            receiver = receiver_cls(
+                zmq_handle=self._get_zmq_handle(),
+                device=self.device,
+                use_shm=use_shm,
+            )
+            receiver.receive_weights(
+                on_bucket_received=lambda weights: self._load_weights_with_native_layerwise(models, weights)
+            )
+
+            with torch.device(self.device):
+                for model, model_config in models_with_config:
+                    finalize_layerwise_reload(model, model_config)
+        except Exception as exc:
+            if native_reload_started:
+                self._standard_npu_reload_failure = f"{type(exc).__name__}: {exc}"
+                logger.exception(
+                    "Native NPU weight reload failed. The worker may contain a partially restored, "
+                    "partially loaded, or partially post-processed model and must not be reused; "
+                    "discard/recreate it before the next rollout."
+                )
+            else:
+                logger.exception(
+                    "Native NPU weight reload preflight failed before any layerwise reload or weight load; "
+                    "the model state was not changed by this update attempt."
+                )
+            raise
+
+    def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
+        """Update the weights of the rollout model."""
         from vllm.platforms import current_platform
 
         from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
 
-        if current_platform.device_type == "npu" and self.device is None:
-            self.device = torch.device(f"npu:{self.local_rank}")
+        # Platform is the first dispatch boundary. CUDA must not read NPU graph
+        # config, scan modules for backend capability, import reload APIs, or
+        # participate in the NPU fail-stop state machine.
+        is_npu_platform = current_platform.device_type == "npu"
+        if is_npu_platform:
+            if self.device is None:
+                self.device = torch.device(f"npu:{self.local_rank}")
 
-        previous_reload_failure = getattr(self, "_standard_npu_reload_failure", None)
-        if previous_reload_failure is not None:
-            # Do not let a caller bypass fail-stop by switching the next request
-            # to LoRA, FP8, QAT, or another update mode. The actor still needs to
-            # be discarded by orchestration; this guard specifically prevents
-            # any later weight-update entry on a potentially mixed-policy model.
-            raise RuntimeError(
-                "This vLLM worker cannot perform another weight update because a previous standard NPU reload "
-                f"may have partially updated the model: {previous_reload_failure}. Recreate the worker first."
-            )
+            previous_reload_failure = getattr(self, "_standard_npu_reload_failure", None)
+            if previous_reload_failure is not None:
+                # Switching to LoRA, FP8, or QAT cannot repair a partially
+                # reloaded base model, so reject every later NPU update before
+                # remove_lora, receiver construction, or other mutation.
+                raise RuntimeError(
+                    "This vLLM worker cannot perform another weight update because a previous native NPU reload "
+                    f"may have partially updated the model: {previous_reload_failure}. Recreate the worker first."
+                )
 
         # In async mode, make sure the old lora is removed before adding the new one
         if peft_config and base_sync_done:
@@ -328,146 +405,61 @@ class vLLMColocateWorkerExtension:
         use_standard_weight_load = not (peft_config and base_sync_done) and not is_fp8_model(
             self.model_runner.vllm_config
         )
-        vllm_config = self.model_runner.vllm_config
-        compilation_config = getattr(vllm_config, "compilation_config", None)
-        cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
-        no_cudagraph_mode = getattr(type(cudagraph_mode), "NONE", None)
-        graph_mode_enabled = (
-            not vllm_config.model_config.enforce_eager
-            and no_cudagraph_mode is not None
-            and cudagraph_mode != no_cudagraph_mode
+
+        # Python short-circuiting is part of the compatibility contract: CUDA
+        # never calls the NPU helper, so everything below remains the existing
+        # GPU/legacy control flow and exception behavior.
+        if is_npu_platform and self._uses_native_npu_layerwise_reload(use_standard_weight_load):
+            self._update_weights_from_ipc_with_native_npu_reload(BucketedWeightReceiver, use_shm)
+            return
+
+        if self._is_qat_model:
+            # QAT (compressed-tensors): Prepare for weight loading BEFORE receiving any buckets
+            from verl.utils.qat import prepare_qat_for_load_weights
+
+            for model in self._iter_all_models():
+                prepare_qat_for_load_weights(model, device=self.device)
+            logger.info("QAT: prepare_qat_for_load_weights completed")
+        elif self._is_modelopt_qat:
+            from verl.utils.modelopt.vllm_modelopt_patch import prepare_modelopt_for_weight_reload
+
+            prepare_modelopt_for_weight_reload(self.model_runner.model, device=self.device)
+            logger.info("ModelOpt: prepare_modelopt_for_weight_reload completed")
+        elif use_standard_weight_load:
+            # Re-apply here because async IPC weight sync can happen long after init and lose MoE weight_loader attrs.
+            for model in self._iter_all_models():
+                patch_vllm_moe_model_weight_loader(model)
+
+        assert self.device is not None
+        receiver = BucketedWeightReceiver(
+            zmq_handle=self._get_zmq_handle(),
+            device=self.device,
+            use_shm=use_shm,
         )
-        candidate_models = list(self._iter_all_models())
-        backend_requires_native_reload = self._requires_native_layerwise_reload(candidate_models)
-        # QAT and ModelOpt own separate prepare/load/post-process lifecycles and
-        # must not be routed through this unquantized graph-reload protocol.
-        # Eager mode retains the existing direct-load path: NPUWorker.wake_up
-        # keeps its legacy checkpoint-layout transpose when no graph storage
-        # needs to remain stable.
-        standard_npu_reload = (
-            use_standard_weight_load
-            and not self._is_qat_model
-            and not self._is_modelopt_qat
-            and current_platform.device_type == "npu"
-            and graph_mode_enabled
-            and backend_requires_native_reload
-        )
-        standard_npu_reload_started = False
-
-        try:
-            # Materialize and validate this list before initializing any
-            # layerwise reload. Generator validation that happens mid-iteration
-            # would be too late: the target could already have been mutated when
-            # a missing drafter config is discovered.
-            if standard_npu_reload:
-                standard_models_with_config = list(self._iter_all_models_with_config(require_mtp_draft_config=True))
-                standard_models = [model for model, _ in standard_models_with_config]
-                # Resolve the public API before entering the mutation phase so
-                # an unsupported vLLM version fails without touching weights.
-                try:
-                    from vllm.model_executor.model_loader.reload import (
-                        finalize_layerwise_reload,
-                        initialize_layerwise_reload,
-                    )
-                except ImportError as error:
-                    raise RuntimeError(
-                        "The selected NPU backend requires vLLM's public layerwise reload API for graph-mode "
-                        "weight updates, but initialize_layerwise_reload/finalize_layerwise_reload is unavailable. "
-                        "Use a compatible vLLM release or disable graph mode. No model state has been changed."
-                    ) from error
-            else:
-                standard_models_with_config = None
-                standard_models = None
-
-            if self._is_qat_model:
-                # QAT (compressed-tensors): Prepare for weight loading BEFORE receiving any buckets
-                from verl.utils.qat import prepare_qat_for_load_weights
-
-                for model in self._iter_all_models():
-                    prepare_qat_for_load_weights(model, device=self.device)
-                logger.info("QAT: prepare_qat_for_load_weights completed")
-            elif self._is_modelopt_qat:
-                from verl.utils.modelopt.vllm_modelopt_patch import prepare_modelopt_for_weight_reload
-
-                prepare_modelopt_for_weight_reload(self.model_runner.model, device=self.device)
-                logger.info("ModelOpt: prepare_modelopt_for_weight_reload completed")
-            elif use_standard_weight_load:
-                if standard_npu_reload:
-                    # From this point onward vLLM can replace Parameters and a
-                    # bucket callback can update model state. A later exception
-                    # is therefore not recoverable inside veRL.
-                    standard_npu_reload_started = True
-                    with torch.device(self.device):
-                        for model in standard_models:
-                            initialize_layerwise_reload(model)
-                else:
-                    # Older/non-NPU direct loading paths can replace expert
-                    # Parameters without vLLM's metadata-preserving lifecycle.
-                    for model in self._iter_all_models():
-                        patch_vllm_moe_model_weight_loader(model)
-
-            assert self.device is not None
-            receiver = BucketedWeightReceiver(
-                zmq_handle=self._get_zmq_handle(),
-                device=self.device,
-                use_shm=use_shm,
+        receiver.receive_weights(
+            on_bucket_received=lambda weights: self._update_weights(
+                weights, peft_config=peft_config, base_sync_done=base_sync_done
             )
-            if standard_npu_reload:
-                # Native layerwise reload wraps both Parameters and persistent
-                # buffers. Pass the complete bucket through model.load_weights
-                # so vLLM can materialize and account for both kinds of tensor.
-                # The legacy split/manual-buffer path would otherwise copy into
-                # meta placeholders created by initialize_layerwise_reload.
-                receiver.receive_weights(
-                    on_bucket_received=lambda weights: self._load_weights_with_native_layerwise(
-                        standard_models, weights
-                    )
-                )
-            else:
-                receiver.receive_weights(
-                    on_bucket_received=lambda weights: self._update_weights(
-                        weights, peft_config=peft_config, base_sync_done=base_sync_done
-                    )
-                )
+        )
 
-            if self._is_qat_model:
-                # QAT (compressed-tensors): call process_weights_after_loading AFTER all buckets are received
-                from verl.utils.qat import manual_process_weights_after_loading
+        if self._is_qat_model:
+            # QAT (compressed-tensors): call process_weights_after_loading AFTER all buckets are received
+            from verl.utils.qat import manual_process_weights_after_loading
 
-                for model in self._iter_all_models():
-                    manual_process_weights_after_loading(model)
-                logger.info("QAT: process_weights_after_loading completed")
-            elif self._is_modelopt_qat:
-                from verl.utils.modelopt.vllm_modelopt_patch import modelopt_process_weights_after_loading
+            for model in self._iter_all_models():
+                manual_process_weights_after_loading(model)
+            logger.info("QAT: process_weights_after_loading completed")
+        elif self._is_modelopt_qat:
+            from verl.utils.modelopt.vllm_modelopt_patch import modelopt_process_weights_after_loading
 
-                modelopt_process_weights_after_loading(self.model_runner.model)
-                logger.info("ModelOpt QAT: process_weights_after_loading completed")
-            elif use_standard_weight_load:
-                if standard_npu_reload:
-                    with torch.device(self.device):
-                        for model, model_config in standard_models_with_config:
-                            finalize_layerwise_reload(model, model_config)
-                else:
-                    # Some post-load transforms are non-idempotent; run once
-                    # after all buckets on legacy direct-loading paths.
-                    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+            modelopt_process_weights_after_loading(self.model_runner.model)
+            logger.info("ModelOpt QAT: process_weights_after_loading completed")
+        elif use_standard_weight_load:
+            # Some post-load transforms are non-idempotent; run once after all buckets.
+            from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
-                    for model, model_config in self._iter_all_models_with_config():
-                        process_weights_after_loading(model, model_config, self.device)
-        except Exception as exc:
-            if standard_npu_reload_started:
-                self._standard_npu_reload_failure = f"{type(exc).__name__}: {exc}"
-                logger.exception(
-                    "Standard NPU weight reload failed. The worker may contain a partially restored, "
-                    "partially loaded, or partially post-processed model and must not be reused; "
-                    "discard/recreate it before the next rollout."
-                )
-            elif standard_npu_reload:
-                logger.exception(
-                    "Standard NPU weight reload preflight failed before any layerwise reload or weight load; "
-                    "the model state was not changed by this update attempt."
-                )
-            raise
+            for model, model_config in self._iter_all_models_with_config():
+                process_weights_after_loading(model, model_config, self.device)
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
@@ -483,9 +475,19 @@ class vLLMColocateWorkerExtension:
 
     @staticmethod
     def _load_weights_with_native_layerwise(models, weights):
-        """Load a complete parameter/buffer bucket through vLLM's native API."""
+        """Load one owned parameter/buffer bucket through vLLM's native API.
+
+        BucketedWeightReceiver exposes views into a communication buffer that
+        the sender reuses after the callback acknowledges the bucket. Native
+        layerwise loading may defer a tensor until a related shard arrives or
+        until finalization, so retaining those views would let a later bucket
+        silently overwrite earlier checkpoint data. Clone once per bucket to
+        transfer ownership from IPC to the native loader; target and MTP
+        drafter then consume the same immutable snapshot.
+        """
+        owned_weights = [(name, tensor.clone()) for name, tensor in weights]
         for model in models:
-            model.load_weights(weights)
+            model.load_weights(owned_weights)
 
     def _update_weights(self, weights: list[tuple[str, torch.Tensor]], peft_config: dict, base_sync_done: bool):
         if peft_config and base_sync_done:
