@@ -267,53 +267,25 @@ class vLLMColocateWorkerExtension:
 
         return models_with_config
 
-    @staticmethod
-    def _requires_native_layerwise_reload(models) -> bool:
-        """Detect a backend's opt-in to vLLM's native reload protocol.
+    def _uses_native_npu_mtp_reload(self, use_standard_weight_load: bool) -> bool:
+        """Select native reload only for a standard-weight NPU MTP pair.
 
-        This is a capability handshake, not a model-name or vLLM-version check.
-        Backends that do not declare the capability retain veRL's existing
-        direct-load behavior, including older vLLM releases without the public
-        layerwise reload API.
-        """
-        return any(
-            getattr(getattr(module, "quant_method", None), "requires_native_layerwise_reload", False) is True
-            for model in models
-            for module in model.modules()
-        )
+        The caller has already proved that this is an NPU worker.  A real MTP
+        target/drafter pair must use one native transaction in both graph and
+        eager execution: wake-up can leave the target in checkpoint layout
+        while the independent drafter remains in runtime layout, and graph
+        execution additionally requires copy-back into captured storage.
 
-    def _uses_native_npu_layerwise_reload(self, use_standard_weight_load: bool) -> bool:
-        """Select the native protocol after the caller has proved NPU.
-
-        Graph execution requires native copy-back to graph-captured storage.
-        Non-graph execution keeps veRL's existing direct protocol except for an
-        MTP target/drafter pair: those two models start an update in asymmetric
-        layouts after NPU wake-up, so they use one native transaction after an
-        explicit backend canonicalization step.  This is a protocol/capability
-        decision, not a model-name or vLLM-version check.
+        Do not infer this policy from backend ``quant_method`` attributes.
+        That cross-repository capability handshake made a missing or partially
+        upgraded backend silently fall back to the unsafe direct MTP path.
+        The native preflight below instead requires the matching worker prepare
+        hook before any model mutation.  Non-MTP NPU updates, including graph
+        mode, deliberately retain the existing direct-load behavior.
         """
         if not use_standard_weight_load or self._is_qat_model or self._is_modelopt_qat:
             return False
-
-        vllm_config = self.model_runner.vllm_config
-        model_config = getattr(vllm_config, "model_config", None)
-        enforce_eager = getattr(model_config, "enforce_eager", True)
-        compilation_config = getattr(vllm_config, "compilation_config", None)
-        cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
-        no_cudagraph_mode = getattr(type(cudagraph_mode), "NONE", None)
-        graph_mode_active = not enforce_eager and no_cudagraph_mode is not None and cudagraph_mode != no_cudagraph_mode
-        if not graph_mode_active and not self._use_mtp_drafter_weight_sync():
-            return False
-
-        # Deduplication here only avoids a redundant capability scan. It does
-        # not alter the common model iterators or any CUDA/legacy load count.
-        candidate_models = []
-        seen_model_ids = set()
-        for model in self._iter_all_models():
-            if id(model) not in seen_model_ids:
-                seen_model_ids.add(id(model))
-                candidate_models.append(model)
-        return self._requires_native_layerwise_reload(candidate_models)
+        return self._use_mtp_drafter_weight_sync()
 
     def monkey_patch_model(self, vocab_size: int):
         for model in self._iter_all_models():
@@ -405,9 +377,9 @@ class vLLMColocateWorkerExtension:
 
         from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
 
-        # Platform is the first dispatch boundary. CUDA must not scan modules
-        # for an NPU backend capability, import reload APIs, or participate in
-        # the NPU fail-stop state machine.
+        # Platform is the first dispatch boundary. CUDA must not enter NPU MTP
+        # reload selection, import reload APIs, or participate in the NPU
+        # fail-stop state machine.
         is_npu_platform = current_platform.device_type == "npu"
         if is_npu_platform:
             if self.device is None:
@@ -432,17 +404,18 @@ class vLLMColocateWorkerExtension:
         )
 
         # Python short-circuiting is part of the compatibility contract: CUDA
-        # never calls the NPU helper, so everything below remains the existing
-        # GPU/legacy control flow and exception behavior. Graph NPU updates use
-        # native copy-back; an eager MTP target/drafter pair uses the same public
-        # transaction only after backend-owned view canonicalization.
-        if is_npu_platform and self._uses_native_npu_layerwise_reload(use_standard_weight_load):
+        # never calls the NPU helper, so every GPU path retains the existing
+        # control flow and exception behavior. A standard NPU MTP pair uses one
+        # native target/drafter transaction in graph and eager execution;
+        # non-MTP NPU updates retain the direct master-branch protocol.
+        if is_npu_platform and self._uses_native_npu_mtp_reload(use_standard_weight_load):
             self._update_weights_from_ipc_with_native_npu_reload(BucketedWeightReceiver, use_shm)
             return
 
-        # A non-capability/legacy NPU MTP path still must validate the drafter
-        # config before the receiver or any direct load. Otherwise the drafter
-        # could receive parameters and then be silently skipped by postprocess.
+        # Validate any standard NPU direct-load topology before receiver
+        # construction. The native MTP branch has already returned above, but
+        # keeping this preflight local to NPU preserves the fail-before-mutation
+        # guarantee if another standard topology is introduced later.
         if is_npu_platform and use_standard_weight_load:
             self._require_mtp_drafter_config_for_npu_reload()
 

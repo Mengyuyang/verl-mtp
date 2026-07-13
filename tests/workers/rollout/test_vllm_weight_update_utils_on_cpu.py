@@ -327,9 +327,7 @@ def _make_standard_npu_reload_fakes(
     }, fake_model_loader_utils
 
 
-def _build_standard_reload_worker(
-    main_model, drafter_model=None, draft_model_config="draft_config", native_reload_capability=True
-):
+def _build_standard_reload_worker(main_model, drafter_model=None, draft_model_config="draft_config"):
     class _FakeCUDAGraphMode(enum.Enum):
         NONE = 0
         FULL = 1
@@ -349,13 +347,6 @@ def _build_standard_reload_worker(
     worker.model_runner = _FakeModelRunner(main_model, speculative_config=spec_config)
     worker.model_runner.vllm_config.model_config = types.SimpleNamespace(enforce_eager=False)
     worker.model_runner.vllm_config.compilation_config = types.SimpleNamespace(cudagraph_mode=_FakeCUDAGraphMode.FULL)
-    if native_reload_capability:
-        for model in (main_model, drafter_model):
-            if model is not None:
-                model.model.layers[0].quant_method = types.SimpleNamespace(
-                    requires_native_layerwise_reload=True,
-                    prepare_for_native_layerwise_reload=lambda _layer: False,
-                )
     main_model._test_reload_name = "target"
     if drafter_model is not None:
         worker.model_runner.drafter = _Drafter(drafter_model)
@@ -366,17 +357,33 @@ def _build_standard_reload_worker(
     worker._is_modelopt_qat = False
     worker._get_zmq_handle = lambda: "ipc://cpu-test"
 
-    def _prepare_model_for_native_layerwise_reload(model):
-        for module in model.modules():
-            quant_method = getattr(module, "quant_method", None)
-            if getattr(quant_method, "requires_native_layerwise_reload", False) is True:
-                prepare = getattr(quant_method, "prepare_for_native_layerwise_reload", None)
-                if not callable(prepare):
-                    raise RuntimeError("incomplete native reload test capability")
-                prepare(module)
-
-    worker.prepare_model_for_native_layerwise_reload = _prepare_model_for_native_layerwise_reload
+    # The hook is owned by the matching vLLM-Ascend worker. veRL only requires
+    # it to be callable before mutation and must not inspect backend modules or
+    # quant_method attributes to decide whether the transaction is safe.
+    worker.prepare_model_for_native_layerwise_reload = lambda _model: None
     return worker
+
+
+@pytest.mark.parametrize(
+    "has_mtp_drafter,use_standard_weight_load,is_qat_model,is_modelopt_qat,expected",
+    [
+        pytest.param(True, True, False, False, True, id="standard-mtp-pair"),
+        pytest.param(False, True, False, False, False, id="standard-non-mtp"),
+        pytest.param(True, False, False, False, False, id="non-standard-mtp-pair"),
+        pytest.param(True, True, True, False, False, id="compressed-tensors-qat-mtp-pair"),
+        pytest.param(True, True, False, True, False, id="modelopt-qat-mtp-pair"),
+    ],
+)
+def test_native_npu_mtp_selector_has_narrow_scope(
+    has_mtp_drafter, use_standard_weight_load, is_qat_model, is_modelopt_qat, expected
+):
+    target = _ToyModel()
+    drafter = _ToyModel() if has_mtp_drafter else None
+    worker = _build_standard_reload_worker(target, drafter)
+    worker._is_qat_model = is_qat_model
+    worker._is_modelopt_qat = is_modelopt_qat
+
+    assert worker._uses_native_npu_mtp_reload(use_standard_weight_load) is expected
 
 
 def test_common_model_iterators_preserve_existing_target_drafter_occurrences():
@@ -453,7 +460,7 @@ def test_cuda_update_does_not_call_native_npu_dispatch():
     main_model = _ToyModel()
     worker = _build_standard_reload_worker(main_model)
     worker._update_weights = lambda *args, **kwargs: events.append("load")
-    worker._uses_native_npu_layerwise_reload = lambda *_args: pytest.fail("CUDA entered the NPU-only dispatch")
+    worker._uses_native_npu_mtp_reload = lambda *_args: pytest.fail("CUDA entered the NPU-only dispatch")
     fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
         events, bucket_names=("bucket",), device_type="cuda"
     )
@@ -464,7 +471,7 @@ def test_cuda_update_does_not_call_native_npu_dispatch():
     assert events == ["receiver:init", "load", "postprocess"]
 
 
-@pytest.mark.parametrize("forbidden_probe", ["cudagraph_mode", "enforce_eager", "capability"])
+@pytest.mark.parametrize("forbidden_probe", ["cudagraph_mode", "enforce_eager"])
 def test_cuda_direct_path_never_probes_npu_reload_state(forbidden_probe):
     events = []
     main_model = _ToyModel()
@@ -483,12 +490,9 @@ def test_cuda_direct_path_never_probes_npu_reload_state(forbidden_probe):
 
     if forbidden_probe == "cudagraph_mode":
         worker.model_runner.vllm_config.compilation_config = _GraphConfigTrap()
-    elif forbidden_probe == "enforce_eager":
-        worker.model_runner.vllm_config.model_config = _ModelConfigTrap()
     else:
-        worker._requires_native_layerwise_reload = lambda _models: pytest.fail(
-            "CUDA path scanned NPU native-reload capability"
-        )
+        worker.model_runner.vllm_config.model_config = _ModelConfigTrap()
+    worker._uses_native_npu_mtp_reload = lambda *_args: pytest.fail("CUDA entered the NPU-only dispatch")
 
     fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
         events, bucket_names=("bucket",), device_type="cuda"
@@ -625,7 +629,7 @@ def test_cuda_update_modes_keep_legacy_dispatch(mode, expected_events, monkeypat
     worker = _build_standard_reload_worker(target, drafter)
     worker._is_qat_model = mode == "qat"
     worker._is_modelopt_qat = mode == "modelopt"
-    worker._uses_native_npu_layerwise_reload = lambda *_args: pytest.fail("CUDA entered the NPU-only dispatch")
+    worker._uses_native_npu_mtp_reload = lambda *_args: pytest.fail("CUDA entered the NPU-only dispatch")
     worker._update_weights = lambda *args, **kwargs: events.append("load")
     worker.remove_lora = lambda _lora_id: events.append("lora:remove")
 
@@ -680,7 +684,7 @@ def test_cuda_update_modes_keep_legacy_dispatch(mode, expected_events, monkeypat
     assert events == expected_events
 
 
-def test_npu_eager_non_mtp_capability_retains_direct_protocol_without_graph_config():
+def test_npu_eager_non_mtp_retains_direct_protocol_without_graph_config():
     events = []
     main_model = _ToyModel()
     main_model.load_weights = lambda weights: events.append("load:target")
@@ -699,7 +703,7 @@ def test_npu_eager_non_mtp_capability_retains_direct_protocol_without_graph_conf
     assert events == ["receiver:init", "load:target", "postprocess"]
 
 
-def test_npu_cudagraph_none_non_mtp_capability_retains_direct_protocol():
+def test_npu_cudagraph_none_non_mtp_retains_direct_protocol():
     events = []
     main_model = _ToyModel()
     main_model.load_weights = lambda weights: events.append("load:target")
@@ -748,11 +752,40 @@ def test_npu_mtp_canonicalizes_both_models_before_native_initialize(execution_mo
     ]
 
 
-def test_npu_eager_model_without_backend_capability_retains_direct_load_protocol():
-    """Older/non-opt-in backends keep the upstream eager behavior exactly."""
+@pytest.mark.parametrize("execution_mode", ["graph", "eager"])
+def test_npu_mtp_selection_does_not_scan_backend_quant_method(execution_mode):
+    """A real MTP pair selects native reload without a veRL/backend attribute handshake."""
+    events = []
+    target = _ToyModel()
+    drafter = _ToyModel()
+    target.load_weights = lambda weights: events.append("load:target")
+    drafter.load_weights = lambda weights: events.append("load:drafter")
+    worker = _build_standard_reload_worker(target, drafter)
+    if execution_mode == "eager":
+        worker.model_runner.vllm_config.model_config.enforce_eager = True
+    worker.prepare_model_for_native_layerwise_reload = lambda model: events.append(f"prepare:{model._test_reload_name}")
+
+    fakes, _ = _make_standard_npu_reload_fakes(events, bucket_names=("bucket",), device_type="npu")
+    _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
+
+    assert events == [
+        "prepare:target",
+        "prepare:drafter",
+        "initialize:target",
+        "initialize:drafter",
+        "receiver:init",
+        "load:target",
+        "load:drafter",
+        "finalize:target",
+        "finalize:drafter",
+    ]
+
+
+def test_npu_eager_non_mtp_retains_direct_load_protocol():
+    """A non-MTP NPU worker keeps the upstream eager direct-load behavior."""
     events = []
     main_model = _ToyModel()
-    worker = _build_standard_reload_worker(main_model, native_reload_capability=False)
+    worker = _build_standard_reload_worker(main_model)
     worker.model_runner.vllm_config.model_config.enforce_eager = True
     worker._update_weights = lambda *args, **kwargs: events.append("load")
     fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
@@ -765,10 +798,10 @@ def test_npu_eager_model_without_backend_capability_retains_direct_load_protocol
     assert events == ["receiver:init", "load", "postprocess"]
 
 
-def test_npu_graph_model_without_backend_capability_retains_direct_load_protocol():
+def test_npu_graph_non_mtp_retains_direct_load_protocol():
     events = []
     main_model = _ToyModel()
-    worker = _build_standard_reload_worker(main_model, native_reload_capability=False)
+    worker = _build_standard_reload_worker(main_model)
     worker._update_weights = lambda *args, **kwargs: events.append("load")
     fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
         events, bucket_names=("bucket",), device_type="npu"
@@ -780,9 +813,9 @@ def test_npu_graph_model_without_backend_capability_retains_direct_load_protocol
     assert events == ["receiver:init", "load", "postprocess"]
 
 
-def test_native_reload_capability_requires_public_vllm_api_before_mutation(caplog):
+def test_native_mtp_reload_requires_public_vllm_api_before_mutation(caplog):
     events = []
-    worker = _build_standard_reload_worker(_ToyModel())
+    worker = _build_standard_reload_worker(_ToyModel(), _ToyModel())
     fakes, _ = _make_standard_npu_reload_fakes(events, reload_api_available=False)
 
     with caplog.at_level("ERROR"):
@@ -795,7 +828,7 @@ def test_native_reload_capability_requires_public_vllm_api_before_mutation(caplo
 
 def test_native_reload_requires_backend_prepare_hook_before_mutation(caplog):
     events = []
-    worker = _build_standard_reload_worker(_ToyModel())
+    worker = _build_standard_reload_worker(_ToyModel(), _ToyModel())
     worker.prepare_model_for_native_layerwise_reload = None
     fakes, _ = _make_standard_npu_reload_fakes(events)
 
@@ -811,7 +844,8 @@ def test_standard_npu_reload_rethrows_initialize_failure_and_poisons_worker(capl
     events = []
     main_model = _ToyModel()
     failure = ValueError("layerwise initialize failed")
-    worker = _build_standard_reload_worker(main_model)
+    drafter_model = _ToyModel()
+    worker = _build_standard_reload_worker(main_model, drafter_model)
     worker._load_weights_with_native_layerwise = lambda *args, **kwargs: events.append("load")
     fakes, _ = _make_standard_npu_reload_fakes(events, initialize_error=failure)
 
@@ -829,7 +863,8 @@ def test_standard_npu_reload_rethrows_initialize_failure_and_poisons_worker(capl
 def test_standard_npu_reload_marks_worker_unusable_after_lifecycle_failure(failure_stage, caplog):
     events = []
     main_model = _ToyModel()
-    worker = _build_standard_reload_worker(main_model)
+    drafter_model = _ToyModel()
+    worker = _build_standard_reload_worker(main_model, drafter_model)
     failure = RuntimeError(f"{failure_stage} failed")
 
     if failure_stage == "load":
@@ -856,15 +891,16 @@ def test_standard_npu_reload_marks_worker_unusable_after_lifecycle_failure(failu
     assert worker._standard_npu_reload_failure == f"RuntimeError: {failure_stage} failed"
     assert "must not be reused" in caplog.text
     if failure_stage == "load":
-        assert events == ["initialize:target", "receiver:init", "load"]
+        assert events == ["initialize:target", "initialize:drafter", "receiver:init", "load"]
     else:
-        assert events == ["initialize:target", "receiver:init", "load", "finalize:target"]
+        assert events == ["initialize:target", "initialize:drafter", "receiver:init", "load", "finalize:target"]
 
 
 def test_poisoned_standard_npu_worker_rejects_next_update_before_receiver():
     events = []
     main_model = _ToyModel()
-    worker = _build_standard_reload_worker(main_model)
+    drafter_model = _ToyModel()
+    worker = _build_standard_reload_worker(main_model, drafter_model)
     failure = RuntimeError("bucket failed")
 
     def _fail_load(*args, **kwargs):

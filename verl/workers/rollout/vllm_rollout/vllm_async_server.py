@@ -84,6 +84,37 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 
+def _extract_ascend_request_spec_decode_stats(kv_transfer_params: Any) -> tuple[Any, Optional[tuple[int, int, int]]]:
+    """Consume vLLM-Ascend's request-scoped speculative-decoding stats.
+
+    vLLM-Ascend transports these cumulative counters through a reserved entry in
+    ``RequestOutput.kv_transfer_params`` because that field already travels from
+    EngineCore to the frontend on every request, including when vLLM's global
+    logging is disabled.  veRL must remove the private entry before exposing real
+    KV-transfer metadata to its PD path.
+
+    Non-dict payloads and dicts without the reserved entry are returned unchanged,
+    which keeps upstream vLLM/GPU behavior identical.  A malformed private entry
+    is consumed but ignored so it cannot leak into a later PD request.
+    """
+    if not isinstance(kv_transfer_params, dict):
+        return kv_transfer_params, None
+
+    public_kv_transfer_params = dict(kv_transfer_params)
+    raw_stats = public_kv_transfer_params.pop("__vllm_ascend_request_spec_decode_stats__", None)
+    if raw_stats is None:
+        return public_kv_transfer_params, None
+
+    is_valid = (
+        isinstance(raw_stats, (tuple, list))
+        and len(raw_stats) == 3
+        and all(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in raw_stats)
+        and raw_stats[1] <= raw_stats[0]
+    )
+    stats = tuple(raw_stats) if is_valid else None
+    return public_kv_transfer_params or None, stats
+
+
 class vLLMHttpServer:
     """vLLM http server in single node, this is equivalent to launch server with command line:
     ```
@@ -675,14 +706,30 @@ class vLLMHttpServer:
         if hasattr(final_res.outputs[0], "num_preempted"):
             num_preempted = final_res.outputs[0].num_preempted
 
-        response_kv_transfer_params = getattr(final_res, "kv_transfer_params", None)
+        response_kv_transfer_params, ascend_spec_decode_stats = _extract_ascend_request_spec_decode_stats(
+            getattr(final_res, "kv_transfer_params", None)
+        )
         if response_kv_transfer_params is not None:
             extra_fields["kv_transfer_params"] = response_kv_transfer_params
 
-        # Re-key backend spec-decoding stats to the rollout-common names.
+        # Re-key backend spec-decoding stats to the rollout-common names.  Ascend
+        # supplies request-scoped cumulative counters through the transport above;
+        # other backends keep using vLLM's existing RequestOutput metrics object.
+        # The fallback is important: this change must not alter GPU MTP behavior.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
-            if spec_decode_stats is None:
+            if ascend_spec_decode_stats is not None:
+                num_draft_tokens, num_accepted_tokens, num_verify_steps = ascend_spec_decode_stats
+            else:
+                request_metrics = getattr(final_res, "metrics", None)
+                spec_decode_stats = getattr(request_metrics, "request_spec_decode_stats", None)
+                if spec_decode_stats is not None:
+                    num_draft_tokens = spec_decode_stats.num_draft_tokens
+                    num_accepted_tokens = spec_decode_stats.num_accepted_tokens
+                    num_verify_steps = spec_decode_stats.num_verify_steps
+                else:
+                    num_draft_tokens = num_accepted_tokens = num_verify_steps = None
+
+            if num_draft_tokens is None:
                 if not self._warned_missing_spec_decode_stats:
                     logger.warning(
                         "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
@@ -690,9 +737,9 @@ class vLLMHttpServer:
                     )
                     self._warned_missing_spec_decode_stats = True
             else:
-                extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
-                extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
-                extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+                extra_fields["spec_num_draft_tokens"] = num_draft_tokens
+                extra_fields["spec_num_accepted_tokens"] = num_accepted_tokens
+                extra_fields["spec_num_verify_steps"] = num_verify_steps
         return TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,

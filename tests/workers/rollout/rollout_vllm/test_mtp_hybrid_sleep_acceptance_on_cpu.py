@@ -49,6 +49,49 @@ class _FakeMtpEngine:
         return num_draft_tokens, num_accepted_tokens, num_verify_steps
 
 
+def test_extract_ascend_request_spec_decode_stats_preserves_public_kv_metadata():
+    original = {
+        "transfer_id": "request-1",
+        "__vllm_ascend_request_spec_decode_stats__": (12, 9, 4),
+    }
+
+    public_metadata, stats = vllm_async_server._extract_ascend_request_spec_decode_stats(original)
+
+    assert public_metadata == {"transfer_id": "request-1"}
+    assert stats == (12, 9, 4)
+    # Extraction must not mutate the RequestOutput owned by vLLM.
+    assert "__vllm_ascend_request_spec_decode_stats__" in original
+
+
+def test_extract_ascend_request_spec_decode_stats_is_noop_for_gpu_payload():
+    original = {"transfer_id": "request-2"}
+
+    public_metadata, stats = vllm_async_server._extract_ascend_request_spec_decode_stats(original)
+
+    assert public_metadata == original
+    assert public_metadata is not original
+    assert stats is None
+
+
+@pytest.mark.parametrize(
+    "raw_stats",
+    [
+        (3, 4, 1),
+        (3, -1, 1),
+        (3, 2),
+        (True, 1, 1),
+        "3,2,1",
+    ],
+)
+def test_extract_ascend_request_spec_decode_stats_consumes_invalid_private_payload(raw_stats):
+    public_metadata, stats = vllm_async_server._extract_ascend_request_spec_decode_stats(
+        {"__vllm_ascend_request_spec_decode_stats__": raw_stats}
+    )
+
+    assert public_metadata is None
+    assert stats is None
+
+
 def test_mtp_hybrid_sleep_keeps_drafter_available_for_nonzero_acceptance(monkeypatch):
     monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device=False: False)
 
