@@ -352,7 +352,10 @@ def _build_standard_reload_worker(
     if native_reload_capability:
         for model in (main_model, drafter_model):
             if model is not None:
-                model.model.layers[0].quant_method = types.SimpleNamespace(requires_native_layerwise_reload=True)
+                model.model.layers[0].quant_method = types.SimpleNamespace(
+                    requires_native_layerwise_reload=True,
+                    prepare_for_native_layerwise_reload=lambda _layer: False,
+                )
     main_model._test_reload_name = "target"
     if drafter_model is not None:
         worker.model_runner.drafter = _Drafter(drafter_model)
@@ -362,6 +365,17 @@ def _build_standard_reload_worker(
     worker._is_qat_model = False
     worker._is_modelopt_qat = False
     worker._get_zmq_handle = lambda: "ipc://cpu-test"
+
+    def _prepare_model_for_native_layerwise_reload(model):
+        for module in model.modules():
+            quant_method = getattr(module, "quant_method", None)
+            if getattr(quant_method, "requires_native_layerwise_reload", False) is True:
+                prepare = getattr(quant_method, "prepare_for_native_layerwise_reload", None)
+                if not callable(prepare):
+                    raise RuntimeError("incomplete native reload test capability")
+                prepare(module)
+
+    worker.prepare_model_for_native_layerwise_reload = _prepare_model_for_native_layerwise_reload
     return worker
 
 
@@ -377,7 +391,9 @@ def test_common_model_iterators_preserve_existing_target_drafter_occurrences():
     ]
 
 
-def test_standard_npu_reload_allows_official_mtp_shared_submodules():
+@pytest.mark.parametrize("execution_mode", ["graph", "eager", "cudagraph_none"])
+def test_standard_npu_reload_allows_official_mtp_shared_submodules(execution_mode):
+    """Target/drafter use one native transaction in graph and non-graph modes."""
     events = []
     target = _ToyModel()
     drafter = _ToyModel()
@@ -387,6 +403,11 @@ def test_standard_npu_reload_allows_official_mtp_shared_submodules():
     target.load_weights = lambda weights: events.append("load:target")
     drafter.load_weights = lambda weights: events.append("load:drafter")
     worker = _build_standard_reload_worker(target, drafter)
+    if execution_mode == "eager":
+        worker.model_runner.vllm_config.model_config.enforce_eager = True
+    elif execution_mode == "cudagraph_none":
+        graph_mode_type = type(worker.model_runner.vllm_config.compilation_config.cudagraph_mode)
+        worker.model_runner.vllm_config.compilation_config.cudagraph_mode = graph_mode_type.NONE
 
     fakes, _ = _make_standard_npu_reload_fakes(events, bucket_names=("bucket",))
     _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
@@ -444,7 +465,7 @@ def test_cuda_update_does_not_call_native_npu_dispatch():
 
 
 @pytest.mark.parametrize("forbidden_probe", ["cudagraph_mode", "enforce_eager", "capability"])
-def test_cuda_direct_path_never_probes_npu_graph_capability(forbidden_probe):
+def test_cuda_direct_path_never_probes_npu_reload_state(forbidden_probe):
     events = []
     main_model = _ToyModel()
     worker = _build_standard_reload_worker(main_model)
@@ -659,15 +680,15 @@ def test_cuda_update_modes_keep_legacy_dispatch(mode, expected_events, monkeypat
     assert events == expected_events
 
 
-def test_npu_eager_reload_retains_direct_load_protocol():
+def test_npu_eager_non_mtp_capability_retains_direct_protocol_without_graph_config():
     events = []
     main_model = _ToyModel()
+    main_model.load_weights = lambda weights: events.append("load:target")
     worker = _build_standard_reload_worker(main_model)
     worker.model_runner.vllm_config.model_config.enforce_eager = True
-    # Older supported vLLM releases do not expose compilation_config. The
-    # capability check must fail closed to the existing direct-load path.
+    # The eager native exception is scoped to an actual MTP target/drafter
+    # transaction. A single model keeps the existing direct protocol.
     del worker.model_runner.vllm_config.compilation_config
-    worker._update_weights = lambda *args, **kwargs: events.append("load")
     fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
         events, bucket_names=("bucket",), device_type="npu"
     )
@@ -675,15 +696,64 @@ def test_npu_eager_reload_retains_direct_load_protocol():
 
     _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
 
-    assert events == ["receiver:init", "load", "postprocess"]
+    assert events == ["receiver:init", "load:target", "postprocess"]
 
 
-def test_npu_cudagraph_none_retains_direct_load_protocol():
+def test_npu_cudagraph_none_non_mtp_capability_retains_direct_protocol():
     events = []
     main_model = _ToyModel()
+    main_model.load_weights = lambda weights: events.append("load:target")
     worker = _build_standard_reload_worker(main_model)
     graph_mode_type = type(worker.model_runner.vllm_config.compilation_config.cudagraph_mode)
     worker.model_runner.vllm_config.compilation_config.cudagraph_mode = graph_mode_type.NONE
+    fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
+        events, bucket_names=("bucket",), device_type="npu"
+    )
+    fake_model_loader_utils.process_weights_after_loading = lambda *args, **kwargs: events.append("postprocess")
+
+    _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
+
+    assert events == ["receiver:init", "load:target", "postprocess"]
+
+
+@pytest.mark.parametrize("execution_mode", ["graph", "eager"])
+def test_npu_mtp_canonicalizes_both_models_before_native_initialize(execution_mode):
+    events = []
+    target = _ToyModel()
+    drafter = _ToyModel()
+    target.load_weights = lambda weights: events.append("load:target")
+    drafter.load_weights = lambda weights: events.append("load:drafter")
+    worker = _build_standard_reload_worker(target, drafter)
+    if execution_mode == "eager":
+        worker.model_runner.vllm_config.model_config.enforce_eager = True
+
+    def _prepare(model):
+        events.append(f"prepare:{model._test_reload_name}")
+
+    worker.prepare_model_for_native_layerwise_reload = _prepare
+    fakes, _ = _make_standard_npu_reload_fakes(events, bucket_names=("bucket",), device_type="npu")
+
+    _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
+
+    assert events == [
+        "prepare:target",
+        "prepare:drafter",
+        "initialize:target",
+        "initialize:drafter",
+        "receiver:init",
+        "load:target",
+        "load:drafter",
+        "finalize:target",
+        "finalize:drafter",
+    ]
+
+
+def test_npu_eager_model_without_backend_capability_retains_direct_load_protocol():
+    """Older/non-opt-in backends keep the upstream eager behavior exactly."""
+    events = []
+    main_model = _ToyModel()
+    worker = _build_standard_reload_worker(main_model, native_reload_capability=False)
+    worker.model_runner.vllm_config.model_config.enforce_eager = True
     worker._update_weights = lambda *args, **kwargs: events.append("load")
     fakes, fake_model_loader_utils = _make_standard_npu_reload_fakes(
         events, bucket_names=("bucket",), device_type="npu"
@@ -721,6 +791,20 @@ def test_native_reload_capability_requires_public_vllm_api_before_mutation(caplo
 
     assert events == []
     assert "before any layerwise reload or weight load" in caplog.text
+
+
+def test_native_reload_requires_backend_prepare_hook_before_mutation(caplog):
+    events = []
+    worker = _build_standard_reload_worker(_ToyModel())
+    worker.prepare_model_for_native_layerwise_reload = None
+    fakes, _ = _make_standard_npu_reload_fakes(events)
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(RuntimeError, match="matching veRL and vLLM-Ascend versions"):
+            _run_with_fake_modules(fakes, worker.update_weights_from_ipc)
+
+    assert events == []
+    assert "model state was not changed" in caplog.text
 
 
 def test_standard_npu_reload_rethrows_initialize_failure_and_poisons_worker(caplog):
@@ -803,12 +887,18 @@ def test_poisoned_standard_npu_worker_rejects_next_update_before_receiver():
     assert events == first_attempt_events
 
 
-def test_standard_npu_reload_has_stable_order_across_two_updates():
-    """Protect ordering and prove that one worker can complete two reloads."""
+@pytest.mark.parametrize("execution_mode", ["graph", "eager", "cudagraph_none"])
+def test_standard_npu_reload_has_stable_order_across_two_updates(execution_mode):
+    """Protect two-model ordering across two graph or non-graph reloads."""
     events = []
     main_model = _ToyModel()
     drafter_model = _ToyModel()
     worker = _build_standard_reload_worker(main_model, drafter_model)
+    if execution_mode == "eager":
+        worker.model_runner.vllm_config.model_config.enforce_eager = True
+    elif execution_mode == "cudagraph_none":
+        graph_mode_type = type(worker.model_runner.vllm_config.compilation_config.cudagraph_mode)
+        worker.model_runner.vllm_config.compilation_config.cudagraph_mode = graph_mode_type.NONE
     worker._load_weights_with_native_layerwise = lambda models, weights: events.append(f"load:{weights[0][0]}")
 
     fakes, _ = _make_standard_npu_reload_fakes(events)

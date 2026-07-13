@@ -232,6 +232,20 @@ class vLLMColocateWorkerExtension:
             if draft_cfg is not None:
                 yield self._get_drafter_model(), draft_cfg
 
+    def _require_mtp_drafter_config_for_npu_reload(self):
+        """Return the MTP drafter/config pair or fail before an NPU mutation."""
+        if not self._use_mtp_drafter_weight_sync():
+            return None
+
+        draft_cfg = self._get_draft_model_config()
+        if draft_cfg is None:
+            raise RuntimeError(
+                "Cannot start an NPU weight reload for an MTP drafter: "
+                "vllm_config.speculative_config.draft_model_config is missing. "
+                "No reload preparation or weight load has been attempted."
+            )
+        return self._get_drafter_model(), draft_cfg
+
     def _get_native_npu_reload_models_with_config(self):
         """Return the validated models used only by native NPU reload.
 
@@ -245,15 +259,9 @@ class vLLMColocateWorkerExtension:
         models_with_config = [(target_model, self.model_runner.vllm_config.model_config)]
         seen_model_ids = {id(target_model)}
 
-        if self._use_mtp_drafter_weight_sync():
-            drafter_model = self._get_drafter_model()
-            draft_cfg = self._get_draft_model_config()
-            if draft_cfg is None:
-                raise RuntimeError(
-                    "Cannot start a native NPU weight reload for an MTP drafter: "
-                    "vllm_config.speculative_config.draft_model_config is missing. "
-                    "No layerwise reload or weight load has been attempted."
-                )
+        drafter_with_config = self._require_mtp_drafter_config_for_npu_reload()
+        if drafter_with_config is not None:
+            drafter_model, draft_cfg = drafter_with_config
             if id(drafter_model) not in seen_model_ids:
                 models_with_config.append((drafter_model, draft_cfg))
 
@@ -261,7 +269,7 @@ class vLLMColocateWorkerExtension:
 
     @staticmethod
     def _requires_native_layerwise_reload(models) -> bool:
-        """Detect a backend's opt-in to vLLM's graph-stable reload protocol.
+        """Detect a backend's opt-in to vLLM's native reload protocol.
 
         This is a capability handshake, not a model-name or vLLM-version check.
         Backends that do not declare the capability retain veRL's existing
@@ -277,23 +285,24 @@ class vLLMColocateWorkerExtension:
     def _uses_native_npu_layerwise_reload(self, use_standard_weight_load: bool) -> bool:
         """Select the native protocol after the caller has proved NPU.
 
-        This helper must never be called from CUDA. The cheap update-mode gates
-        come first, followed by graph configuration, and only then the module
-        capability scan. Missing or older configuration fails closed to veRL's
-        existing direct-load protocol.
+        Graph execution requires native copy-back to graph-captured storage.
+        Non-graph execution keeps veRL's existing direct protocol except for an
+        MTP target/drafter pair: those two models start an update in asymmetric
+        layouts after NPU wake-up, so they use one native transaction after an
+        explicit backend canonicalization step.  This is a protocol/capability
+        decision, not a model-name or vLLM-version check.
         """
         if not use_standard_weight_load or self._is_qat_model or self._is_modelopt_qat:
             return False
 
         vllm_config = self.model_runner.vllm_config
         model_config = getattr(vllm_config, "model_config", None)
-        if getattr(model_config, "enforce_eager", True):
-            return False
-
+        enforce_eager = getattr(model_config, "enforce_eager", True)
         compilation_config = getattr(vllm_config, "compilation_config", None)
         cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
         no_cudagraph_mode = getattr(type(cudagraph_mode), "NONE", None)
-        if no_cudagraph_mode is None or cudagraph_mode == no_cudagraph_mode:
+        graph_mode_active = not enforce_eager and no_cudagraph_mode is not None and cudagraph_mode != no_cudagraph_mode
+        if not graph_mode_active and not self._use_mtp_drafter_weight_sync():
             return False
 
         # Deduplication here only avoids a redundant capability scan. It does
@@ -317,10 +326,10 @@ class vLLMColocateWorkerExtension:
         """Run one complete native reload transaction for an NPU worker.
 
         Preflight resolves the complete target/drafter topology and vLLM's
-        public lifecycle API before model mutation. Once the first initialize
-        call is attempted, any error can leave mixed reload state; the worker is
-        therefore marked unusable and must be recreated instead of falling back
-        to the legacy loader.
+        public lifecycle API and backend prepare hook before model mutation.
+        Once the first prepare/initialize call is attempted, any error can leave
+        mixed reload state; the worker is therefore marked unusable and must be
+        recreated instead of falling back to the legacy loader.
         """
         native_reload_started = False
         try:
@@ -334,12 +343,28 @@ class vLLMColocateWorkerExtension:
                 )
             except ImportError as error:
                 raise RuntimeError(
-                    "The selected NPU backend requires vLLM's public layerwise reload API for graph-mode "
+                    "The selected NPU backend requires vLLM's public layerwise reload API for online checkpoint "
                     "weight updates, but initialize_layerwise_reload/finalize_layerwise_reload is unavailable. "
-                    "Use a compatible vLLM release or disable graph mode. No model state has been changed."
+                    "Use a compatible vLLM release. No model state has been changed."
                 ) from error
 
+            prepare_model = getattr(self, "prepare_model_for_native_layerwise_reload", None)
+            if not callable(prepare_model):
+                raise RuntimeError(
+                    "The selected NPU backend requires native layerwise reload, but the worker does not provide "
+                    "prepare_model_for_native_layerwise_reload(). Use matching veRL and vLLM-Ascend versions. "
+                    "No model state has been changed."
+                )
+
             with torch.device(self.device):
+                for model in models:
+                    # NPU wake-up keeps its public direct-load contract and may
+                    # leave the target registered as a checkpoint-layout view.
+                    # The backend reverses only that temporary view before vLLM
+                    # snapshots the runtime tensors.  An untouched MTP drafter
+                    # is already canonical, so its hook is an idempotent no-op.
+                    native_reload_started = True
+                    prepare_model(model)
                 for model in models:
                     # The call itself can partially mutate a model before it
                     # raises, so the fail-stop boundary starts immediately
@@ -380,9 +405,9 @@ class vLLMColocateWorkerExtension:
 
         from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
 
-        # Platform is the first dispatch boundary. CUDA must not read NPU graph
-        # config, scan modules for backend capability, import reload APIs, or
-        # participate in the NPU fail-stop state machine.
+        # Platform is the first dispatch boundary. CUDA must not scan modules
+        # for an NPU backend capability, import reload APIs, or participate in
+        # the NPU fail-stop state machine.
         is_npu_platform = current_platform.device_type == "npu"
         if is_npu_platform:
             if self.device is None:
@@ -408,10 +433,18 @@ class vLLMColocateWorkerExtension:
 
         # Python short-circuiting is part of the compatibility contract: CUDA
         # never calls the NPU helper, so everything below remains the existing
-        # GPU/legacy control flow and exception behavior.
+        # GPU/legacy control flow and exception behavior. Graph NPU updates use
+        # native copy-back; an eager MTP target/drafter pair uses the same public
+        # transaction only after backend-owned view canonicalization.
         if is_npu_platform and self._uses_native_npu_layerwise_reload(use_standard_weight_load):
             self._update_weights_from_ipc_with_native_npu_reload(BucketedWeightReceiver, use_shm)
             return
+
+        # A non-capability/legacy NPU MTP path still must validate the drafter
+        # config before the receiver or any direct load. Otherwise the drafter
+        # could receive parameters and then be silently skipped by postprocess.
+        if is_npu_platform and use_standard_weight_load:
+            self._require_mtp_drafter_config_for_npu_reload()
 
         if self._is_qat_model:
             # QAT (compressed-tensors): Prepare for weight loading BEFORE receiving any buckets
