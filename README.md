@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> This is a public Qwen3.5-35B-A3B MTP Ascend trial snapshot, not an official veRL release.
+> Use it together with `Mengyuyang/vllm-ascend-mtp`.
+> See the [中文环境版本与试用说明](MTP_TRIAL_GUIDE_ZH.md) before installation.
+
 <div align="center">
  👋 Hi, everyone!
     verl is a RL training library initiated by <b>ByteDance Seed team</b> and maintained by the verl community.
