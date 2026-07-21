@@ -24,14 +24,18 @@ Megatron/MindSpeed Bridge 能力仍由基础训练环境提供。
 | 组件 | 本次公开试用身份 |
 |---|---|
 | `Mengyuyang/verl-mtp` | `main` |
-| veRL 核心代码冻结来源 | `468353515abae526b697a36c74e762e3828f096b` |
+| veRL upstream 基线 | `a07d3e32d2b40ec35e9514ebebd7361db4d6f554` |
+| veRL NPU MTP 核心修复 | `cbb9afe1fd5606ae414661286dbc68d7dfd51608` |
+| veRL PR #5599 合入提交 | `a32d63538a765577f73b7f420c28cb0fe89f650e` |
 | `Mengyuyang/vllm-ascend-mtp` | `main` |
 | vLLM-Ascend 核心代码冻结来源 | `728a937384dee263ce1d914757e637983e14fbe5` |
 | vLLM-Ascend 当前声明的 vLLM main-verified 提交 | `1f486d96a17303ce8db8e02be39545b2be338446` |
 | veRL 包版本 | `0.9.0.dev` |
 
-新仓库 `main` 还会包含本试用说明提交，因此 `main` HEAD 会晚于上表中的“核心代码冻结来源”。
-可以使用 `git log --oneline` 查看二者关系。
+公开仓库 `main` 还包含兼容旧试用历史的整合提交和说明文档，因此 `main` HEAD 会晚于表中的
+“核心修复”。需要检视本次运行逻辑时，请比较 `a07d3e32..cbb9afe1`，不要把公开仓库的
+历史整合提交误认为正式 PR diff。详细方法见
+[NPU MTP native reload 详细代码走读](MTP_NATIVE_NPU_RELOAD_CODE_WALKTHROUGH_ZH.md)。
 
 ## 3. 环境版本口径
 
@@ -228,5 +232,6 @@ worker 上静默 fallback 或重试。
 - 从 engine config 到异常位置的完整日志；
 - 至少两个 step 的 MTP loss、update_weights、reward 和 acceptance 指标。
 
-当前 `verl-mtp` 试用快照还包含实验环境所需的 Megatron-Bridge PR 6695 兼容内容。
-正式上游 MTP PR 会将该兼容内容与 MTP reload/stats 修改拆开。
+Megatron-Bridge 兼容内容现在由包含 veRL PR #5599 的 upstream 基线提供，不再把早期 6695
+回补作为一组独立运行补丁叠加。旧回补提交仅作为公开仓库可快进更新的历史祖先保留；正式
+检视本次 NPU MTP reload 修复时只看 `a07d3e32..cbb9afe1`。
