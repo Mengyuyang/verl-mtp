@@ -22,9 +22,7 @@ import json
 import os
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from numbers import Integral
 from pprint import pprint
 from typing import Any, Optional
 
@@ -137,115 +135,6 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
-def _to_python_list(values, field_name: str) -> list:
-    """Normalize a list-like metrics column without assuming NumPy semantics."""
-    try:
-        normalized = values.tolist() if hasattr(values, "tolist") else list(values)
-        return normalized if isinstance(normalized, list) else list(normalized)
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"{field_name} must be a one-dimensional list-like value") from error
-
-
-def _is_spec_decode_counter(value) -> bool:
-    """Return whether ``value`` is a concrete non-negative integer counter."""
-    # bool is an Integral subclass in Python, but accepting True/False here
-    # would turn malformed telemetry into plausible 1/0 token counts.
-    return isinstance(value, Integral) and not isinstance(value, (bool, np.bool_)) and value >= 0
-
-
-def _normalize_spec_decode_mask(values, expected_length: int) -> list[bool]:
-    """Validate an aligned one-dimensional boolean padding mask."""
-    mask = _to_python_list(values, "spec decode non_padding_mask")
-    if len(mask) != expected_length:
-        raise ValueError(
-            f"spec decode values and non_padding_mask must have the same length, got {expected_length} and {len(mask)}"
-        )
-    if not all(isinstance(value, (bool, np.bool_)) for value in mask):
-        raise ValueError("spec decode non_padding_mask must contain only boolean values")
-    return [bool(value) for value in mask]
-
-
-def extract_spec_decode_stats(extra_fields, non_padding_mask=None):
-    """Extract optional per-request speculative-decoding counters atomically.
-
-    TransferQueue can materialize a non-tensor column as a tensordict
-    ``LinkedList`` without ``tolist()``, while other producers return a Python
-    list, NumPy object array, or another object that does provide ``tolist``.
-    This helper normalizes all of those forms before inspecting rows.
-
-    Draft, accepted, and verify counters are one semantic unit. If any real
-    sample is missing one field or contains a non-integral/negative value, all
-    three results are returned as ``None`` so callers skip the optional metric.
-    Reporting zeros in that case would falsely mean "speculation ran but
-    accepted nothing". Padding rows are intentionally represented by aligned
-    zero placeholders because ``compute_spec_decode_metrics`` removes them with
-    the same mask before aggregation.
-
-    Args:
-        extra_fields: Per-request mapping column returned by TransferQueue.
-        non_padding_mask: Optional list-like mask aligned with ``extra_fields``.
-
-    Returns:
-        ``(drafts, accepts, verifies)`` lists, or ``(None, None, None)`` when
-        optional telemetry is unavailable/malformed for any real request.
-
-    Raises:
-        ValueError: If ``non_padding_mask`` is not list-like or its length does
-            not match ``extra_fields``.
-    """
-    if extra_fields is None:
-        return None, None, None
-
-    try:
-        normalized = _to_python_list(extra_fields, "spec decode extra_fields")
-    except ValueError:
-        # The entire column is optional telemetry. Treat an unsupported column
-        # representation like an unavailable real row rather than failing PPO.
-        return None, None, None
-
-    if non_padding_mask is None:
-        keep_mask = [True] * len(normalized)
-    else:
-        keep_mask = _normalize_spec_decode_mask(non_padding_mask, len(normalized))
-
-    required_fields = (
-        "spec_num_draft_tokens",
-        "spec_num_accepted_tokens",
-        "spec_num_verify_steps",
-    )
-    spec_drafts = []
-    spec_accepts = []
-    spec_verifies = []
-
-    for keep, extra_field in zip(keep_mask, normalized, strict=True):
-        if not keep:
-            spec_drafts.append(0)
-            spec_accepts.append(0)
-            spec_verifies.append(0)
-            continue
-
-        if not isinstance(extra_field, Mapping) or not all(field in extra_field for field in required_fields):
-            return None, None, None
-
-        values = tuple(extra_field[field] for field in required_fields)
-        if not all(_is_spec_decode_counter(value) for value in values):
-            return None, None, None
-        if values[1] > values[0]:
-            # Both vLLM and SGLang define these as cumulative accepted draft
-            # tokens and cumulative proposed draft tokens for one request.
-            # Accepting more tokens than were drafted would turn a malformed
-            # producer row into an acceptance rate above 100%.
-            return None, None, None
-
-        # Convert NumPy integral scalars to built-in ints so the returned lists
-        # are independent of the producer's container implementation.
-        spec_drafts.append(int(values[0]))
-        spec_accepts.append(int(values[1]))
-        spec_verifies.append(int(values[2]))
-
-    return spec_drafts, spec_accepts, spec_verifies
-
-
 def compute_spec_decode_metrics(
     spec_drafts,
     spec_accepts,
@@ -267,36 +156,19 @@ def compute_spec_decode_metrics(
     """
     if spec_drafts is None and spec_accepts is None and spec_verifies is None:
         return {}
-    if spec_drafts is None or spec_accepts is None or spec_verifies is None:
-        raise ValueError(
-            "spec_decode metrics require all three of spec_num_draft_tokens / "
-            "spec_num_accepted_tokens / spec_num_verify_steps; got partial inputs"
-        )
+    assert spec_drafts is not None and spec_accepts is not None and spec_verifies is not None, (
+        "spec_decode metrics require all three of spec_num_draft_tokens / "
+        "spec_num_accepted_tokens / spec_num_verify_steps; got partial inputs"
+    )
 
-    drafts = _to_python_list(spec_drafts, "spec_num_draft_tokens")
-    accepts = _to_python_list(spec_accepts, "spec_num_accepted_tokens")
-    verifies = _to_python_list(spec_verifies, "spec_num_verify_steps")
-    if not (len(drafts) == len(accepts) == len(verifies)):
-        raise ValueError(
-            "spec_decode counter columns must have the same length, "
-            f"got drafts={len(drafts)}, accepts={len(accepts)}, verifies={len(verifies)}"
-        )
-
-    for field_name, values in (
-        ("spec_num_draft_tokens", drafts),
-        ("spec_num_accepted_tokens", accepts),
-        ("spec_num_verify_steps", verifies),
-    ):
-        if not all(_is_spec_decode_counter(value) for value in values):
-            raise ValueError(f"{field_name} must contain only non-negative integer counters (not bool)")
-    if any(accepted > draft for draft, accepted in zip(drafts, accepts, strict=True)):
-        raise ValueError("spec_num_accepted_tokens cannot exceed spec_num_draft_tokens for the same request")
+    drafts = spec_drafts.tolist() if hasattr(spec_drafts, "tolist") else list(spec_drafts)
+    accepts = spec_accepts.tolist() if hasattr(spec_accepts, "tolist") else list(spec_accepts)
+    verifies = spec_verifies.tolist() if hasattr(spec_verifies, "tolist") else list(spec_verifies)
 
     if non_padding_mask is not None:
-        keep_mask = _normalize_spec_decode_mask(non_padding_mask, len(drafts))
-        drafts = [d for d, keep in zip(drafts, keep_mask, strict=True) if keep]
-        accepts = [a for a, keep in zip(accepts, keep_mask, strict=True) if keep]
-        verifies = [v for v, keep in zip(verifies, keep_mask, strict=True) if keep]
+        drafts = [d for d, keep in zip(drafts, non_padding_mask, strict=True) if keep]
+        accepts = [a for a, keep in zip(accepts, non_padding_mask, strict=True) if keep]
+        verifies = [v for v, keep in zip(verifies, non_padding_mask, strict=True) if keep]
 
     if len(drafts) == 0:
         return {}
@@ -532,7 +404,7 @@ class RayPPOTrainer:
 
         self.train_dataloader = StatefulDataLoader(
             dataset=self.train_dataset,
-            batch_size=self.config.data.get("gen_batch_size", self.config.data.train_batch_size),
+            batch_size=self.config.data.get("gen_batch_size", None) or self.config.data.train_batch_size,
             num_workers=num_workers,
             drop_last=True,
             collate_fn=collate_fn,
@@ -938,12 +810,24 @@ class RayPPOTrainer:
             engine_config.infer_max_token_len_per_gpu = critic_cfg.ppo_infer_max_token_len_per_gpu
             engine_config.max_token_len_per_gpu = critic_cfg.ppo_max_token_len_per_gpu
 
+            # Build the critic profiler config via the hydra path (same as the actor / ref / SFT),
+            # so its tool_config entries are real dataclass instances the torch/nsys/npu backends can
+            # read. The critic is a standalone TrainingWorker (no outer ActorRolloutRefWorker wrapper),
+            # and the trainer drives start_profile()/stop_profile() and train_batch annotation directly
+            # on it; without a profiler_config its DistProfiler silently degrades to a no-op, so the
+            # critic (update_critic / compute_values) was never profiled by any backend.
+            critic_omega_profiler_config = self.config.critic.get("profiler", {})
+            critic_profiler_config = (
+                omega_conf_to_dataclass(critic_omega_profiler_config) if critic_omega_profiler_config else None
+            )
+
             critic_cfg = TrainingWorkerConfig(
                 model_type="value_model",
                 model_config=orig_critic_cfg.model,
                 engine_config=engine_config,
                 optimizer_config=orig_critic_cfg.optim,
                 checkpoint_config=orig_critic_cfg.checkpoint,
+                profiler_config=critic_profiler_config,
                 extra_context=getattr(self, "_critic_extra_context", {}),
             )
 

@@ -1,8 +1,3 @@
-> [!IMPORTANT]
-> This is a public Qwen3.5-35B-A3B MTP Ascend trial snapshot, not an official veRL release.
-> Use it together with `Mengyuyang/vllm-ascend-mtp`.
-> See the [中文环境版本与试用说明](MTP_TRIAL_GUIDE_ZH.md) before installation.
-
 <div align="center">
  👋 Hi, everyone!
     verl is a RL training library initiated by <b>ByteDance Seed team</b> and maintained by the verl community.
@@ -53,6 +48,7 @@ verl is fast with:
 </p>
 
 ## News
+- [2026/07] [RL-Insight](https://github.com/verl-project/rl-insight) is released: online observability for reinforcement learning training. RL-Insight connects training-side metrics, RL state traces, and service dashboards across distributed rollout and optimization workloads.
 - [2026/06] [verl-SpeCo](https://github.com/verl-project/verl-SpeCo) is pre-released: a co-training framework for speculative decoding across RL training and inference, keeping draft models aligned during training and reusable for accelerated serving, built on top of verl.
 - [2026/05] [uni-agent](https://github.com/verl-project/uni-agent) is released: a unified agent framework to build, run, and train LLM agents at scale, built on top of verl.
 - [2026/05] [VeRL-Omni](https://github.com/verl-project/verl-omni) is pre-released: a unified RL stack for diffusion and omni-modal model post-training built on top of verl. Read the [blog post](https://vllm.ai/blog/2026-05-14-verl-omni) for details.

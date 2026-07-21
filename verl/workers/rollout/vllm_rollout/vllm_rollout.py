@@ -262,9 +262,16 @@ class ServerAdapter(BaseRollout):
 
     @torch.no_grad()
     async def update_weights(
-        self, weights: Generator[tuple[str, torch.Tensor], None, None], global_steps: int = None, **kwargs
+        self,
+        weights: Generator[tuple[str, torch.Tensor], None, None],
+        global_steps: int = None,
+        wire_format: str = "named_tensors",
+        **kwargs,
     ):
         """Update model weights via CUDA IPC (fallback to shared memory if IPC not supported) to inference workers."""
+        assert wire_format == "named_tensors", (
+            f"vLLM rollout only consumes full named tensors; got wire_format={wire_format!r}"
+        )
         start_time = time.time()
 
         future = await self._execute_method(
@@ -279,9 +286,11 @@ class ServerAdapter(BaseRollout):
             bucket_size_mb=bucket_size_mb,
             use_shm=self.use_shm,
         )
-        if _should_expand_vllm_moe_params() and not (
-            kwargs.get("peft_config") is not None and kwargs.get("base_sync_done", False)
-        ):
+        # With LoRA enabled (peft_config), vLLM wraps FusedMoE so the per-expert
+        # checkpoint keys no longer resolve (`experts.w13_weight` becomes
+        # `experts.base_layer.w13_weight`); only the packed `experts.gate_up_proj`
+        # / `experts.down_proj` load path is wrapper-aware, so keep tensors packed.
+        if _should_expand_vllm_moe_params() and kwargs.get("peft_config") is None:
             weights = _iter_vllm_compatible_moe_params(weights)
         await sender.async_send_weights(weights)
 

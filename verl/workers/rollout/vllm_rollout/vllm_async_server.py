@@ -41,10 +41,16 @@ from verl.utils.device import get_resource_name, get_visible_devices_keyword, is
 from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
 from verl.utils.profiler import DistProfiler, build_vllm_profiler_args
 from verl.utils.tokenizer import normalize_token_ids
+from verl.utils.tracking import RLInsightLogger
 from verl.utils.vllm.vllm_fp8_utils import apply_vllm_fp8_patches
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
-from verl.workers.rollout.utils import get_max_position_embeddings, qwen2_5_vl_dedup_image_tokens, run_uvicorn
+from verl.workers.rollout.utils import (
+    get_max_position_embeddings,
+    get_vision_placeholder_token_ids,
+    qwen2_5_vl_dedup_image_tokens,
+    run_uvicorn,
+)
 from verl.workers.rollout.vllm_rollout.utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
@@ -82,37 +88,6 @@ else:
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
-
-
-def _extract_ascend_request_spec_decode_stats(kv_transfer_params: Any) -> tuple[Any, Optional[tuple[int, int, int]]]:
-    """Consume vLLM-Ascend's request-scoped speculative-decoding stats.
-
-    vLLM-Ascend transports these cumulative counters through a reserved entry in
-    ``RequestOutput.kv_transfer_params`` because that field already travels from
-    EngineCore to the frontend on every request, including when vLLM's global
-    logging is disabled.  veRL must remove the private entry before exposing real
-    KV-transfer metadata to its PD path.
-
-    Non-dict payloads and dicts without the reserved entry are returned unchanged,
-    which keeps upstream vLLM/GPU behavior identical.  A malformed private entry
-    is consumed but ignored so it cannot leak into a later PD request.
-    """
-    if not isinstance(kv_transfer_params, dict):
-        return kv_transfer_params, None
-
-    public_kv_transfer_params = dict(kv_transfer_params)
-    raw_stats = public_kv_transfer_params.pop("__vllm_ascend_request_spec_decode_stats__", None)
-    if raw_stats is None:
-        return public_kv_transfer_params, None
-
-    is_valid = (
-        isinstance(raw_stats, (tuple, list))
-        and len(raw_stats) == 3
-        and all(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in raw_stats)
-        and raw_stats[1] <= raw_stats[0]
-    )
-    stats = tuple(raw_stats) if is_valid else None
-    return public_kv_transfer_params or None, stats
 
 
 class vLLMHttpServer:
@@ -493,8 +468,14 @@ class vLLMHttpServer:
 
         # Don't keep the dummy data in memory
         await engine_client.reset_mm_cache()
+        # A sampled <|image_pad|>/<|video_pad|> has no image behind it, and every consumer of the
+        # sequence assumes it does. Mask them out with the OOV tail, so the policy cannot pick one.
         await engine_client.collective_rpc(
-            method="monkey_patch_model", kwargs={"vocab_size": len(self.model_config.tokenizer)}
+            method="monkey_patch_model",
+            kwargs={
+                "vocab_size": len(self.model_config.tokenizer),
+                "banned_token_ids": get_vision_placeholder_token_ids(self.model_config.processor),
+            },
         )
 
         build_app_sig = inspect.signature(build_app)
@@ -651,19 +632,20 @@ class vLLMHttpServer:
                     lora_name=VLLM_LORA_NAME, lora_int_id=VLLM_LORA_INT_ID, lora_path=VLLM_LORA_PATH
                 )
 
-        generator = self.engine.generate(
-            prompt=prompt,
-            sampling_params=sampling_params,
-            request_id=request_id,
-            lora_request=lora_request,
-            priority=priority,
-        )
+        with RLInsightLogger.trace_state("vllm_generate", state_lane_id=f"replica_{self.replica_rank}"):
+            generator = self.engine.generate(
+                prompt=prompt,
+                sampling_params=sampling_params,
+                request_id=request_id,
+                lora_request=lora_request,
+                priority=priority,
+            )
 
-        # Get final response
-        final_res: Optional[RequestOutput] = None
-        async for output in generator:
-            final_res = output
-        assert final_res is not None
+            # Get final response
+            final_res: Optional[RequestOutput] = None
+            async for output in generator:
+                final_res = output
+            assert final_res is not None
 
         extra_fields = {"global_steps": self.global_steps}
         # Handle abort case: when the request is aborted by pause_generation(abort),
@@ -706,30 +688,14 @@ class vLLMHttpServer:
         if hasattr(final_res.outputs[0], "num_preempted"):
             num_preempted = final_res.outputs[0].num_preempted
 
-        response_kv_transfer_params, ascend_spec_decode_stats = _extract_ascend_request_spec_decode_stats(
-            getattr(final_res, "kv_transfer_params", None)
-        )
+        response_kv_transfer_params = getattr(final_res, "kv_transfer_params", None)
         if response_kv_transfer_params is not None:
             extra_fields["kv_transfer_params"] = response_kv_transfer_params
 
-        # Re-key backend spec-decoding stats to the rollout-common names.  Ascend
-        # supplies request-scoped cumulative counters through the transport above;
-        # other backends keep using vLLM's existing RequestOutput metrics object.
-        # The fallback is important: this change must not alter GPU MTP behavior.
+        # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            if ascend_spec_decode_stats is not None:
-                num_draft_tokens, num_accepted_tokens, num_verify_steps = ascend_spec_decode_stats
-            else:
-                request_metrics = getattr(final_res, "metrics", None)
-                spec_decode_stats = getattr(request_metrics, "request_spec_decode_stats", None)
-                if spec_decode_stats is not None:
-                    num_draft_tokens = spec_decode_stats.num_draft_tokens
-                    num_accepted_tokens = spec_decode_stats.num_accepted_tokens
-                    num_verify_steps = spec_decode_stats.num_verify_steps
-                else:
-                    num_draft_tokens = num_accepted_tokens = num_verify_steps = None
-
-            if num_draft_tokens is None:
+            spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
+            if spec_decode_stats is None:
                 if not self._warned_missing_spec_decode_stats:
                     logger.warning(
                         "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
@@ -737,9 +703,9 @@ class vLLMHttpServer:
                     )
                     self._warned_missing_spec_decode_stats = True
             else:
-                extra_fields["spec_num_draft_tokens"] = num_draft_tokens
-                extra_fields["spec_num_accepted_tokens"] = num_accepted_tokens
-                extra_fields["spec_num_verify_steps"] = num_verify_steps
+                extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
+                extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
+                extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
         return TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
@@ -1085,11 +1051,6 @@ class vLLMHttpServer:
         quantization = self.config.quantization
         hf_overrides = {}
 
-        if is_torch_npu_available(check_device=False):
-            from verl.utils.vllm.npu_vllm_patch import check_vllm_ascend_before_server_launch
-
-            check_vllm_ascend_before_server_launch()
-
         # Handle QAT (Quantization-Aware Training) configuration
         qat_config_dict = getattr(self.config, "qat", {}) or {}
         if qat_config_dict.get("enable", False):
@@ -1139,6 +1100,11 @@ class vLLMHttpServer:
                 apply_vllm_fp8_patches()
                 # for subprocesses patching
                 os.environ["VERL_VLLM_FP8_QUANT_ENABLED"] = "1"
+
+        model_quantization_config = getattr(self.model_config.hf_config, "quantization_config", {}) or {}
+        if quantization is None and model_quantization_config.get("quant_method") == "fp8":
+            apply_vllm_fp8_patches()
+            os.environ["VERL_VLLM_FP8_QUANT_ENABLED"] = "1"
 
         if quantization is not None and self.config.quantization_config_file is not None:
             hf_overrides["quantization_config_file"] = self.config.quantization_config_file

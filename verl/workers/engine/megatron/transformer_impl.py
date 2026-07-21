@@ -38,6 +38,7 @@ from verl.utils.megatron.pipeline_parallel import make_batch_generator
 from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction, apply_router_replay_patch
 from verl.utils.megatron.router_replay_utils import (
     RouterReplayHelper,
+    build_r3_replay_mask,
     merge_router_topk_indices,
     pp_gather,
     reorder_and_merge_vpp_layers,
@@ -49,7 +50,7 @@ from verl.utils.megatron.tensor_parallel import (
     vocab_parallel_log_probs_from_logits,
     vocab_parallel_sum_pi_squared,
 )
-from verl.utils.megatron_peft_utils import add_base_layer_suffix, build_peft_config_for_vllm
+from verl.utils.megatron_peft_utils import build_peft_config_for_vllm
 from verl.utils.megatron_utils import (
     check_mtp_config,
     get_megatron_module_device,
@@ -235,6 +236,15 @@ class MegatronEngine(BaseEngine):
             }
             for key, value in override_transformer_config.items():
                 provider_overrides[key] = value
+            if (
+                self.model_config.hf_config.model_type == "deepseek_v4"
+                and not self.model_config.mtp.enable
+                and getattr(provider, "mtp_num_layers", 0)
+            ):
+                provider_overrides["mtp_num_layers"] = 0
+                csa_compress_ratios = getattr(provider, "csa_compress_ratios", None)
+                if csa_compress_ratios is not None:
+                    provider_overrides["csa_compress_ratios"] = csa_compress_ratios[: provider.num_layers]
             if self.enable_routing_replay:
                 if hasattr(provider, "moe_enable_routing_replay"):
                     provider_overrides["moe_enable_routing_replay"] = True
@@ -246,20 +256,10 @@ class MegatronEngine(BaseEngine):
 
                 provider.transformer_layer_spec = modelopt_transformer_layer_spec
 
-            # Megatron-Bridge >= v0.5.0 provides apply_overrides_and_finalize.
-            # Megatron-Bridge <  v0.5.0 does not, so we fall back to manual setattr + finalize.
-            if hasattr(provider, "apply_overrides_and_finalize"):
-                provider.apply_overrides_and_finalize(
-                    dtype=self.param_dtype,
-                    overrides=provider_overrides,
-                )
-            else:
-                provider.params_dtype = self.param_dtype
-                provider.fp16 = self.param_dtype == torch.float16
-                provider.bf16 = self.param_dtype == torch.bfloat16
-                for name, value in provider_overrides.items():
-                    setattr(provider, name, value)
-                provider.finalize()
+            provider.apply_overrides_and_finalize(
+                dtype=self.param_dtype,
+                overrides=provider_overrides,
+            )
             self.provider = provider
             tf_config = None  # Will be set after model creation
         self.bridge = bridge
@@ -267,12 +267,14 @@ class MegatronEngine(BaseEngine):
         if not self.bridge:
             self.weight_converter = get_mcore_weight_converter(self.model_config.hf_config, self.dtype)
 
-        # Set enable_routing_replay directly on tf_config instead of passing through
+        # Set router replay directly on tf_config instead of passing through
         # override_transformer_config, because dataclass subclasses like MLATransformerConfig
-        # generate their own __init__ and don't inherit the patched TransformerConfig.__init__
-        # that accepts this kwarg.
+        # generate their own __init__ and may not accept compatibility kwargs.
         if self.enable_routing_replay and tf_config is not None:
-            tf_config.enable_routing_replay = True
+            if hasattr(tf_config, "moe_enable_routing_replay"):
+                tf_config.moe_enable_routing_replay = True
+            else:
+                tf_config.enable_routing_replay = True
 
         if torch.distributed.get_rank() == 0:
             if tf_config is not None:
@@ -823,10 +825,6 @@ class MegatronEngine(BaseEngine):
                 if non_merge_lora_sync
                 else self.bridge.export_hf_weights(self.module)
             )
-            if non_merge_lora_sync:
-                per_tensor_param = add_base_layer_suffix(
-                    per_tensor_param, model_type=self.model_config.hf_config.model_type
-                )
 
         # QAT: process weights through QATWeightExporter for quantized weight sync to vLLM
         if self._qat_enabled:
@@ -1002,7 +1000,16 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         if RouterReplayHelper.is_replay_forward_action(self.tf_config, vp_rank):
             layers_topk_idx = model_inputs["routed_experts"]
-            set_router_replay_data(layers_topk_idx, None, self.tf_config, vp_rank)
+            replay_mask = None
+            if self.engine_config.router_replay.mode == "R3":
+                replay_mask = build_r3_replay_mask(input_ids, batch["response_mask"])
+            set_router_replay_data(
+                layers_topk_idx,
+                None,
+                self.tf_config,
+                vp_rank,
+                replay_mask=replay_mask,
+            )
 
         if pad_mode == DatasetPadMode.NO_PADDING:
             label = input_ids.clone()
